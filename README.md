@@ -9,9 +9,7 @@ A standalone Fabric shader mod for **Minecraft 26.3 (native Vulkan backend)** â€
 ## Screenshots
 
 ![Night campfire](docs/screenshots/01-campfire-night.webp)
-![Sunset castle](docs/screenshots/02-castle-sunset.jpeg)
 ![Forest and clouds](docs/screenshots/03-forest-clouds.webp)
-![River and meadow](docs/screenshots/04-river-meadow.webp)
 ![Cabin and garden](docs/screenshots/05-cabin-garden.webp)
 ![Colorful indoor lighting](docs/screenshots/06-indoor-lights.webp)
 
