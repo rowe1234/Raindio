@@ -9,9 +9,7 @@
 ## 截图
 
 ![夜晚营火](docs/screenshots/01-campfire-night.webp)
-![日落城堡](docs/screenshots/02-castle-sunset.jpeg)
 ![森林与云层](docs/screenshots/03-forest-clouds.webp)
-![河流与草原](docs/screenshots/04-river-meadow.webp)
 ![木屋与花园](docs/screenshots/05-cabin-garden.webp)
 ![彩色灯光室内](docs/screenshots/06-indoor-lights.webp)
 
@@ -49,20 +47,6 @@
 1. 下载 [Releases](../../releases) 中的 `raindio-mod-1.2.4+mc26.3.jar`。
 2. 放入 `.minecraft/mods` 目录。
 3. 启动游戏，在视频设置中将图形后端切换为 **Vulkan**。
-
-## 从源码构建
-
-```bash
-# （可选）仅修改 Metal 原生代码时，在 macOS 上重新编译硬件光追动态库
-bash src/main/native/macos/build_metal_rt.sh
-
-# 编译 GLSL -> SPIR-V 并打包模组 JAR
-./run-gradle.sh build
-```
-
-构建产物：`build/libs/raindio-mod-1.2.4+mc26.3.jar`（已内嵌 `libraindio_metal_rt.dylib` 与全部 `.spv` 着色器）。
-
-每次推送到 `main` 也会由 GitHub Actions 自动构建，产物与源码一致。
 
 ## 目录结构
 
