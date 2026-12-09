@@ -48,6 +48,7 @@ A standalone Fabric shader mod for **Minecraft 26.3 (native Vulkan backend)** �
 2. Place it in the `.minecraft/mods` folder.
 3. Launch the game and switch the graphics backend to **Vulkan** in Video Settings.
 
+## Directory Structure
 ```text
 src/main/
 ├── java/com/raindio/
