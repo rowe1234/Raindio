@@ -1,3 +1,5 @@
+[English](./README_EN.md)
+
 # Raindio Shaders (`raindio-mod`)
 
 ![Build](https://github.com/rowe1234/Raindio/actions/workflows/build.yml/badge.svg)
