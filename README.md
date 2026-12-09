@@ -7,7 +7,6 @@
 ## 截图
 
 ![夜晚营火](docs/screenshots/01-campfire-night.webp)
-![日落城堡](docs/screenshots/02-castle-sunset.jpeg)
 ![森林与云层](docs/screenshots/03-forest-clouds.webp)
 ![河流与草原](docs/screenshots/04-river-meadow.webp)
 ![木屋与花园](docs/screenshots/05-cabin-garden.webp)
