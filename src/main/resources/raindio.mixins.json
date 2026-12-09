@@ -7,6 +7,7 @@
     "GameRendererMixin",
     "LevelRendererMixin",
     "ViewAreaAccessor",
+    "VulkanBackendMixin",
     "VulkanCommandEncoderAccessor"
   ],
   "injectors": {

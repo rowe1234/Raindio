@@ -19,19 +19,27 @@ void main() {
     vec2 uv = texCoord;
     ivec2 pixelCoord = ivec2(gl_FragCoord.xy);
 
-    float waterDepth = texture(depthtex0, uv).r;
     vec4 colortex1_data = texelFetch(colortex1, pixelCoord, 0);
     int blockId = int(colortex1_data.z * 255.0 + 0.5);
+    if (!isMatWater(blockId)) {
+        fragWaterData = vec4(0.5, 0.5, 0.0, 0.02);
+        return;
+    }
+
+    float waterDepth = texelFetch(depthtex0, pixelCoord, 0).r;
+    if (!isSceneDepth(waterDepth)) {
+        fragWaterData = vec4(0.5, 0.5, 0.0, 0.02);
+        return;
+    }
     vec2 encodedDataN = colortex1_data.rg;
     float skyLightData = colortex1_data.a;
 
-    bool isNotSky = isSceneDepth(waterDepth);
     bool isFlowingWater = (blockId == MAT_WATER_FLOWING);
     bool isBubbleCol = (blockId == MAT_BUBBLE_COLUMN);
-    bool isWater = isMatWater(blockId) && isNotSky;
+    bool isWater = true;
     bool underwater = (isEyeInWater == 1);
 
-    // Precompute PTGI Water Surface (with Parallax)
+    // Precompute Procedural Water Surface (with Parallax)
     vec4 waterOut = vec4(0.5, 0.5, 0.0, 0.02);
     if (isWater) {
         vec3 waterViewPos = ScreenToView(uv, waterDepth);

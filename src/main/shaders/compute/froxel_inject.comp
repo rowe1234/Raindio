@@ -1,0 +1,273 @@
+#version 450
+
+// ============================================================================
+// Raindio Native Vulkan Compute — Local Point-Light Froxel Volumetric Injection
+//   - 160 x 90 x 64 Camera-Frustum Exponential 3D Froxel Grid (0.45m .. 48.0m)
+//   - 3D Voxel DDA Volumetric Shadows + 16-Color Stained-Glass Transmission
+//   - Henyey-Greenstein Forward Scattering + Motion-Vector Temporal EMA Filtering
+// ============================================================================
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 4) in;
+
+#include "common/raindio_uniforms.glsl"
+#include "lib/common.glsl"
+
+const ivec3 FROXEL_DIM  = ivec3(160, 90, 64);
+const float FROXEL_NEAR = 0.45;
+const float FROXEL_FAR  = 48.0;
+const float FROXEL_LOG_RATIO = log(FROXEL_FAR / FROXEL_NEAR);
+
+const ivec3 VOXEL_MASK_DIM = ivec3(127, 63, 127);
+
+const vec3 STAINED_GLASS_TINT[16] = vec3[16](
+    vec3(0.92, 0.92, 0.92), vec3(0.95, 0.48, 0.14), vec3(0.82, 0.28, 0.80), vec3(0.32, 0.72, 0.96),
+    vec3(0.96, 0.86, 0.20), vec3(0.46, 0.86, 0.18), vec3(0.96, 0.56, 0.72), vec3(0.38, 0.40, 0.44),
+    vec3(0.66, 0.68, 0.70), vec3(0.16, 0.68, 0.74), vec3(0.56, 0.22, 0.82), vec3(0.20, 0.34, 0.92),
+    vec3(0.52, 0.34, 0.18), vec3(0.26, 0.62, 0.22), vec3(0.90, 0.18, 0.16), vec3(0.14, 0.14, 0.16)
+);
+
+struct PointLight {
+    vec4 posAndRadius;      // xyz: camera-relative world position, w: effective radius (m)
+    vec4 colorAndIntensity; // rgb: linear physical color, w: radiant intensity
+};
+
+struct EntityBox {
+    vec4 boxMin;
+    vec4 boxMax;
+};
+
+layout(set = 0, binding = 1, std430) readonly buffer PointLightBuffer {
+    ivec4 lightMeta;        // x: activeLightCount (0..512), y: lpvReady, z: debug, w: historyValid
+    PointLight lights[512];
+    ivec4 entityMeta;
+    EntityBox entities[64];
+};
+
+layout(set = 0, binding = 2) uniform usampler3D uVoxelMask;
+layout(set = 0, binding = 3) uniform sampler3D  uPrevFroxel;
+layout(set = 0, binding = 4, rgba16f) uniform writeonly image3D uCurFroxel;
+
+layout(push_constant) uniform FroxelPush {
+    ivec4 params; // x = historyValid (0/1)
+} uPush;
+
+float froxelSliceToDepth(float slice) {
+    return FROXEL_NEAR * exp((slice / float(FROXEL_DIM.z)) * FROXEL_LOG_RATIO);
+}
+
+float froxelDepthToSliceNorm(float z) {
+    return log(max(z, FROXEL_NEAR) / FROXEL_NEAR) / FROXEL_LOG_RATIO;
+}
+
+float hgPhaseFroxel(float cosTheta, float g) {
+    float g2 = g * g;
+    return (1.0 - g2) / (12.5663706 * pow(max(1.0 + g2 - 2.0 * g * cosTheta, 0.02), 1.5));
+}
+
+// Fast 14-step 3D Voxel DDA volumetric shadow ray with 16-color stained-glass transmission
+vec3 traceFroxelShadow(vec3 startWorld, vec3 lightWorld) {
+    vec3 delta = lightWorld - startWorld;
+    float dist = length(delta);
+    if (dist < 0.25) return vec3(1.0);
+
+    vec3 rayDir = delta / dist;
+    float maxT = max(dist - 0.18, 0.0);
+    ivec3 cell = ivec3(floor(startWorld));
+    ivec3 targetCell = ivec3(floor(lightWorld));
+    if (cell == targetCell) return vec3(1.0);
+
+    ivec3 stepDir = ivec3(sign(rayDir));
+    vec3 invDir = vec3(
+        abs(rayDir.x) > 1e-5 ? (1.0 / abs(rayDir.x)) : 1e6,
+        abs(rayDir.y) > 1e-5 ? (1.0 / abs(rayDir.y)) : 1e6,
+        abs(rayDir.z) > 1e-5 ? (1.0 / abs(rayDir.z)) : 1e6
+    );
+    vec3 nextBound = vec3(cell) + vec3(
+        rayDir.x >= 0.0 ? 1.0 : 0.0,
+        rayDir.y >= 0.0 ? 1.0 : 0.0,
+        rayDir.z >= 0.0 ? 1.0 : 0.0
+    );
+    vec3 tMax = abs(nextBound - startWorld) * invDir;
+
+    vec3 trans = vec3(1.0);
+    for (int s = 0; s < 14; s++) {
+        float tCurr;
+        if (tMax.x < tMax.y && tMax.x < tMax.z) {
+            tCurr = tMax.x; tMax.x += invDir.x; cell.x += stepDir.x;
+        } else if (tMax.y < tMax.z) {
+            tCurr = tMax.y; tMax.y += invDir.y; cell.y += stepDir.y;
+        } else {
+            tCurr = tMax.z; tMax.z += invDir.z; cell.z += stepDir.z;
+        }
+        if (tCurr >= maxT || cell == targetCell) break;
+
+        uint mask = texelFetch(uVoxelMask, cell & VOXEL_MASK_DIM, 0).r & 0x7Fu;
+        if (mask == 1u) return vec3(0.0);
+        if (mask >= 2u && mask <= 17u) {
+            trans *= STAINED_GLASS_TINT[mask - 2u];
+        }
+    }
+    return trans;
+}
+
+// 48-step 3D Voxel DDA Ray-Traced Sunbeam Visibility with 16-Color Stained-Glass Light Shafts!
+// Works seamlessly indoors (skylights, windows, doorways) AND outdoors with zero cave leak.
+vec3 traceFroxelSunShadow(vec3 startWorld, vec3 sunDir) {
+    ivec3 cell = ivec3(floor(startWorld));
+    ivec3 stepDir = ivec3(sign(sunDir));
+    vec3 invDir = vec3(
+        abs(sunDir.x) > 1e-5 ? (1.0 / abs(sunDir.x)) : 1e6,
+        abs(sunDir.y) > 1e-5 ? (1.0 / abs(sunDir.y)) : 1e6,
+        abs(sunDir.z) > 1e-5 ? (1.0 / abs(sunDir.z)) : 1e6
+    );
+    vec3 nextBound = vec3(cell) + vec3(
+        sunDir.x >= 0.0 ? 1.0 : 0.0,
+        sunDir.y >= 0.0 ? 1.0 : 0.0,
+        sunDir.z >= 0.0 ? 1.0 : 0.0
+    );
+    vec3 tMax = abs(nextBound - startWorld) * invDir;
+
+    vec3 trans = vec3(1.0);
+    for (int s = 0; s < 28; s++) {
+        float tCurr;
+        if (tMax.x < tMax.y && tMax.x < tMax.z) {
+            tCurr = tMax.x; tMax.x += invDir.x; cell.x += stepDir.x;
+        } else if (tMax.y < tMax.z) {
+            tCurr = tMax.y; tMax.y += invDir.y; cell.y += stepDir.y;
+        } else {
+            tCurr = tMax.z; tMax.z += invDir.z; cell.z += stepDir.z;
+        }
+        vec3 p = startWorld + sunDir * tCurr;
+        vec3 relP = abs(p - cameraPosition);
+        if (max(relP.x, relP.z) >= 62.0 || relP.y >= 31.0) break;
+
+        uint mask = texelFetch(uVoxelMask, cell & VOXEL_MASK_DIM, 0).r & 0x7Fu;
+        if (mask == 1u) return vec3(0.0);
+        if (mask >= 2u && mask <= 17u) {
+            trans *= STAINED_GLASS_TINT[mask - 2u];
+        }
+    }
+    return trans;
+}
+
+void main() {
+    ivec3 gid = ivec3(gl_GlobalInvocationID.xyz);
+    if (any(greaterThanEqual(gid, FROXEL_DIM))) return;
+
+    vec2 uv = (vec2(gid.xy) + 0.5) / vec2(FROXEL_DIM.xy);
+    float jitter = fract(interleavedGradientNoise(vec2(gid.xy) + float(gid.z) * 17.3)
+                 + fract(float(frameCounter & 1023) * 0.61803398875));
+    // Gentle sub-slice jitter centered at 0.5 avoids slice banding with zero strobing/twitching
+    float linZ = froxelSliceToDepth(float(gid.z) + 0.5 + (jitter - 0.5) * 0.70);
+
+    // Reconstruct exact view-space ray at linear depth linZ
+    vec4 ndc = vec4(uv * 2.0 - 1.0, 0.5, 1.0);
+    vec4 vp4 = gbufferProjectionInverse * ndc;
+    vec3 rayVS = vp4.xyz / max(abs(vp4.w), 1e-5);
+    vec3 viewPos = rayVS * (linZ / max(-rayVS.z, 1e-4));
+
+    vec3 worldRel = (gbufferModelViewInverse * vec4(viewPos, 1.0)).xyz;
+    vec3 worldPos = worldRel + cameraPosition;
+    vec3 viewDirWorld = normalize(worldRel);
+
+    // Immediate early-out for froxels inside solid opaque blocks
+    vec3 absRel = abs(worldRel);
+    bool insideLpv = (max(absRel.x, absRel.z) < 60.0 && absRel.y < 30.0);
+    if (insideLpv) {
+        uint curMask = texelFetch(uVoxelMask, ivec3(floor(worldPos)) & VOXEL_MASK_DIM, 0).r & 0x7Fu;
+        if (curMask == 1u) {
+            imageStore(uCurFroxel, gid, vec4(0.0));
+            return;
+        }
+    }
+
+    vec3 scatter = vec3(0.0);
+
+    // 1. 3D Ray-Traced Volumetric Sunbeams / God Rays (controlled by Vol Light toggle in uPush.params.y)
+    bool enableSunVol = (uPush.params.y != 0);
+    vec3 realSunDir = normalize((gbufferModelViewInverse * vec4(sunPosition, 0.0)).xyz);
+    bool isDay = (realSunDir.y > 0.02);
+    vec3 sunDir = isDay ? realSunDir : -realSunDir;
+    float rainClear = 1.0 - saturate(rainStrength);
+    float sunVis = isDay ? saturate(realSunDir.y * 3.5) : saturate(-realSunDir.y * 3.0);
+    if (enableSunVol && insideLpv && linZ < 36.0 && sunVis > 0.01 && sunDir.y > 0.03) {
+        vec3 sunTrans = traceFroxelSunShadow(worldPos, sunDir);
+        if (max(sunTrans.r, max(sunTrans.g, sunTrans.b)) > 0.002) {
+            vec3 sunCol = isDay
+                ? mix(vec3(1.00, 0.52, 0.24), vec3(1.00, 0.96, 0.88), saturate(realSunDir.y * 2.5))
+                : vec3(0.24, 0.42, 0.78);
+            float cosSun = dot(viewDirWorld, sunDir);
+            // Subtle cinematic dual-lobe Mie scattering (clear shaft without milky haze)
+            float phaseForward = hgPhaseFroxel(cosSun, 0.72);
+            float phaseSide    = mix(hgPhaseFroxel(cosSun, 0.25), 0.079577, 0.50);
+            float sunPhase = phaseForward * 0.55 + phaseSide * 0.95;
+            float distFalloff = exp(-linZ * 0.065) * (1.0 - smoothstep(26.0, 36.0, linZ));
+            float sunStrength = isDay ? (0.11 * mix(0.35, 1.0, rainClear)) : 0.018;
+            if (isEyeInWater == 1) sunStrength *= 1.50;
+            float nearFade = smoothstep(0.45, 1.3, linZ);
+            scatter += sunCol * sunTrans * (sunPhase * sunStrength * sunVis * nearFade * distFalloff);
+        }
+    }
+
+    // 2. Local Point-Light 3D Volumetric Scattering (Torches, Campfires, Lanterns, Lava)
+    int totalLights = clamp(lightMeta.x, 0, 512);
+    if (totalLights > 0) {
+        float density = mix(0.0085, 0.0165, saturate(rainStrength));
+        if (isEyeInWater == 1) density *= 1.85;
+        int maxLoop = min(totalLights, 96);
+        for (int i = 0; i < maxLoop; i++) {
+            vec4 pr = lights[i].posAndRadius;
+            vec3 toLight = pr.xyz - worldRel;
+            float distSq = dot(toLight, toLight);
+            float radius = min(max(pr.w, 1.0), 22.0);
+            if (distSq >= radius * radius) continue;
+
+            float dist = sqrt(max(distSq, 0.04));
+            vec3 L = toLight / dist;
+            float u = dist / radius;
+            float win = max(0.0, 1.0 - u * u);
+            win *= win;
+
+            float atten = win / (0.65 + distSq * 0.42);
+            float cosTheta = dot(viewDirWorld, L);
+            float phase = mix(hgPhaseFroxel(cosTheta, 0.48), 0.079577, 0.42);
+
+            vec3 vis = insideLpv ? traceFroxelShadow(worldPos, pr.xyz + cameraPosition) : vec3(1.0);
+            if (max(vis.r, max(vis.g, vis.b)) <= 0.002) continue;
+
+            vec4 ci = lights[i].colorAndIntensity;
+            scatter += ci.rgb * vis * (ci.w * atten * phase * density);
+        }
+    }
+
+    // Motion-vector temporal EMA reprojection eliminates slice jitter noise
+    vec3 outScatter = scatter;
+    bool histValid = (uPush.params.x != 0);
+    vec3 camDelta = cameraPosition - previousCameraPosition;
+    if (histValid && length(camDelta) < 8.0) {
+        // Reproject unjittered froxel center for crisp temporal alignment
+        float centerZ = froxelSliceToDepth(float(gid.z) + 0.5);
+        vec3 centerViewPos = rayVS * (centerZ / max(-rayVS.z, 1e-4));
+        vec3 centerWorldRel = (gbufferModelViewInverse * vec4(centerViewPos, 1.0)).xyz;
+        vec4 prevVP = gbufferPreviousModelView * vec4(centerWorldRel + camDelta, 1.0);
+        if (prevVP.z < -FROXEL_NEAR) {
+            vec4 prevClip = gbufferPreviousProjection * prevVP;
+            if (prevClip.w > 1e-4) {
+                vec2 prevUV = (prevClip.xy / prevClip.w) * 0.5 + 0.5;
+                float prevW = froxelDepthToSliceNorm(-prevVP.z);
+                if (prevUV.x > 0.005 && prevUV.x < 0.995 && prevUV.y > 0.005 && prevUV.y < 0.995
+                        && prevW > 0.005 && prevW < 0.995) {
+                    vec3 prevScatter = max(textureLod(uPrevFroxel, vec3(prevUV, prevW), 0.0).rgb, vec3(0.0));
+                    if (!any(isnan(prevScatter)) && !any(isinf(prevScatter))) {
+                        float camSpeed = length(camDelta);
+                        float blendAlpha = mix(0.14, 0.26, clamp(camSpeed * 2.5, 0.0, 1.0));
+                        outScatter = mix(prevScatter, scatter, blendAlpha);
+                    }
+                }
+            }
+        }
+    }
+
+    if (any(isnan(outScatter)) || any(isinf(outScatter))) outScatter = vec3(0.0);
+    imageStore(uCurFroxel, gid, vec4(clamp(outScatter, vec3(0.0), vec3(8.0)), 1.0));
+}

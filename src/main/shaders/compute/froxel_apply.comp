@@ -1,0 +1,42 @@
+#version 450
+
+// ============================================================================
+// Raindio Native Vulkan Compute — Froxel Volumetric Apply Pass
+//   - Single hardware trilinear 3D textureLod into uIntegratedFroxel at depthtex0 linearZ
+//   - Adds local point-light volumetric scattering to HDR colortex0Scratch before TAA/Bloom/AgX
+// ============================================================================
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+#include "common/raindio_uniforms.glsl"
+#include "lib/projection.glsl"
+
+const float FROXEL_NEAR = 0.45;
+const float FROXEL_FAR  = 48.0;
+const float FROXEL_LOG_RATIO = log(FROXEL_FAR / FROXEL_NEAR);
+
+layout(set = 0, binding = 1) uniform sampler2D uHdrIn;
+layout(set = 0, binding = 2) uniform sampler2D depthtex0;
+layout(set = 0, binding = 3) uniform sampler3D uIntegratedFroxel;
+layout(set = 0, binding = 4, rgba16f) uniform writeonly image2D uHdrOut;
+
+void main() {
+    ivec2 outSize = imageSize(uHdrOut);
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    if (gid.x >= outSize.x || gid.y >= outSize.y) return;
+
+    vec4 hdr = texelFetch(uHdrIn, gid, 0);
+    vec2 uv = (vec2(gid) + 0.5) / vec2(max(outSize, ivec2(1)));
+    float rawDepth = texelFetch(depthtex0, gid, 0).r;
+    float linZ = isSceneDepth(rawDepth) ? linearizeDepth(rawDepth) : FROXEL_FAR;
+
+    if (linZ > FROXEL_NEAR) {
+        float w = clamp(log(min(linZ, FROXEL_FAR) / FROXEL_NEAR) / FROXEL_LOG_RATIO, 0.0, 0.995);
+        vec3 froxelLight = max(textureLod(uIntegratedFroxel, vec3(uv, w), 0.0).rgb, vec3(0.0));
+        if (!any(isnan(froxelLight)) && !any(isinf(froxelLight))) {
+            hdr.rgb += froxelLight;
+        }
+    }
+
+    imageStore(uHdrOut, gid, hdr);
+}

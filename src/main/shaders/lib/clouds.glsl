@@ -277,13 +277,13 @@ vec4 traceVolumetricClouds(
             }
             wasInCloud = true;
 
-            bool useDetail = highQuality && (t < 22000.0);
+            bool useDetail = highQuality && (t < 19000.0);
             float d = useDetail ? sampleVolumetricCloud(worldP, hNorm, t, timeVal, rainAmt, true) : coarseD;
 
             if (d > 0.00004) {
                 float stepExt = exp(-d * stepLen);
 
-                float lightOD = marchVolumetricCloudLight(worldP, lightDir, t, timeVal, rainAmt, highQuality);
+                float lightOD = marchVolumetricCloudLight(worldP, lightDir, t, timeVal, rainAmt, highQuality && (t < 15000.0));
                 float powder = 1.0 - exp(-lightOD * 2.1);
                 float powderMix = mix(0.36 + 1.28 * powder, 1.0, saturate(cosTheta * 0.5 + 0.5));
 

@@ -20,10 +20,12 @@ layout(location = 0) out vec4 fragData0;
 layout(location = 1) out vec4 fragData1;
 layout(location = 2) out vec4 fragData2; // Pure unlit linear surface albedo for physical GI & multi-bounce AO
 
-#define PLANT_SSS_INTENSITY 0.32
+#define PLANT_SSS_INTENSITY 0.85
 #define PLANT_SSS_POWER     3.0
-#define PLANT_SSS_WRAP      0.38
-#define AUTO_BEVEL_NORMALS
+#define PLANT_SSS_WRAP      0.52
+#ifndef AUTO_BEVEL_NORMALS
+#define AUTO_BEVEL_NORMALS 0
+#endif
 
 // Golden-angle Vogel disk sample generator (optimal low-discrepancy 2D disk distribution)
 vec2 vogelDiskSample(int sampleIdx, int totalSamples, float phi) {
@@ -52,53 +54,67 @@ vec3 chunkF_Schlick(float cosTheta, vec3 F0) {
 }
 
 // ============================================================================
-// Modern Contact-Hardening PCSS (Percentage-Closer Soft Shadows)
-// 1. Distortion-aware slope-scaled normal offset (zero acne + zero Peter-Panning)
-// 2. 8-tap Vogel blocker search -> physical penumbra estimation
-// 3. 16-tap Vogel PCF with golden-ratio temporal IGN rotation
-// 4. Smooth frustum border fade
+// Modern Contact-Hardening PCSS with Exact Receiver-Plane Depth Bias (RPDB)
+// 1. Undistorted linear-NDC Vogel disk stepping + exact 2D uphill surface slope bias
+//    -> eliminates 100% of grazing-angle staircase shadow-acne stripes on all faces!
+// 2. Tight normal offset (~0.6 texel) + 3D Voxel RT corner sealing -> zero leaks!
+// 3. Contact-hardening Vogel PCF + smooth frustum border fade
 // ============================================================================
-float sampleShadowPCSS(vec3 worldRel, vec3 geomN, vec3 worldLightDir, float NdotL, bool isPlant, float skyLight) {
-    // Evaluate distortion factor at un-biased position so bias scales accurately with local texel size
+vec2 distortShadowNDC(vec2 ndcXY) {
+    float l = length(ndcXY);
+    vec2 d = (l > 0.00001) ? (ndcXY / (l * 0.8 + 0.2)) : (ndcXY / 0.2);
+    return d * 0.5 + 0.5;
+}
+
+float sampleShadowPCSS(vec3 worldRel, vec3 geomN, vec3 worldLightDir, float NdotL, bool isPlant, float skyLight, out float outThickness) {
     vec4 baseClip = shadowProjection * shadowModelView * vec4(worldRel, 1.0);
-    float baseL = length(baseClip.xy / max(abs(baseClip.w), 1e-5));
+    vec3 baseNDC = baseClip.xyz / max(abs(baseClip.w), 1e-5);
+    float baseL = length(baseNDC.xy);
     float distortFactor = (baseL > 0.00001) ? (baseL * 0.8 + 0.2) : 0.2;
-    // Tighter texelScale cap prevents normal bias from poking through thin 1-block walls/roofs
-    float texelScale = clamp(distortFactor * distortFactor * 3.2, 0.30, 1.75);
+
+    // Exact local shadow texel size in undistorted NDC [-1, 1] and world meters
+    float oneTexelUV = 1.0 / max(SHADOW_MAP_RES, 512.0);
+    float texelNDC = 2.0 * oneTexelUV * max(distortFactor, distortFactor * distortFactor * 5.0);
+    float worldTexel = 120.0 * texelNDC;
 
     float slopeSin = sqrt(max(0.0, 1.0 - NdotL * NdotL));
+    float normalBias = isPlant
+        ? max(0.020, worldTexel * 0.45)
+        : clamp(worldTexel * (0.55 + 0.45 * slopeSin), 0.020, 0.16);
     vec3 biasedPos = isPlant
-        ? (worldRel + worldLightDir * (0.020 * texelScale))
-        : (worldRel + geomN * ((0.008 + 0.018 * slopeSin) * texelScale));
+        ? (worldRel + worldLightDir * normalBias)
+        : (worldRel + geomN * normalBias);
 
     vec4 shadowClip = shadowProjection * shadowModelView * vec4(biasedPos, 1.0);
-    vec3 shadowNDC = shadowClip.xyz / max(abs(shadowClip.w), 1e-5);
+    vec3 centerNDC = shadowClip.xyz / max(abs(shadowClip.w), 1e-5);
+    vec2 centerUV = distortShadowNDC(centerNDC.xy);
 
-    float l = length(shadowNDC.xy);
-    float dFac = (l > 0.00001) ? (l * 0.8 + 0.2) : 0.2;
-    shadowNDC.xy /= dFac;
-
-    vec3 shadowCoord = vec3(shadowNDC.xy * 0.5 + 0.5, shadowNDC.z);
     float outdoorFallback = smoothstep(0.45, 0.85, skyLight);
-    if (shadowCoord.x < 0.002 || shadowCoord.x > 0.998 ||
-        shadowCoord.y < 0.002 || shadowCoord.y > 0.998 ||
-        shadowCoord.z < 0.0005 || shadowCoord.z > 0.9995) {
+    outThickness = mix(10.0, 0.6, outdoorFallback);
+    if (centerUV.x < 0.002 || centerUV.x > 0.998 ||
+        centerUV.y < 0.002 || centerUV.y > 0.998 ||
+        centerNDC.z < 0.0005 || centerNDC.z > 0.9995) {
         return outdoorFallback;
     }
 
-    float oneTexel = 1.0 / max(SHADOW_MAP_RES, 512.0);
-    float baseBias = (0.00005 + 0.00012 * slopeSin) * texelScale;
-    float receiverZ = shadowCoord.z - baseBias;
+    // Exact Receiver-Plane Depth Bias (RPDB) in undistorted ortho NDC:
+    // Tracks the receiver block face's exact 2D depth slope across every blocker & PCF tap!
+    vec2 dz_dNDC = vec2(0.0);
+    if (!isPlant) {
+        vec3 nLS = mat3(shadowModelView) * geomN;
+        float safeNz = max(nLS.z, 0.12);
+        dz_dNDC = clamp(vec2(nLS.x, -nLS.y) / (2.5 * safeNz), vec2(-3.5), vec2(3.5));
+    }
+    float slopeMag = length(dz_dNDC);
+    float quantBias = 0.00010 + texelNDC * (0.35 + 1.15 * slopeMag);
+    float centerReceiverZ = centerNDC.z - quantBias;
 
-    // With TAA enabled, unlock golden-ratio temporal rotation for silky-smooth PCSS convergence;
-    // when falling back to FXAA/OFF, keep static spatial IGN to avoid shadow boiling.
 #if defined(TAA_ENABLED) && TAA_ENABLED == 1
     float phi = fract(interleavedGradientNoise(gl_FragCoord.xy) + fract(float(frameCounter & 1023) * 0.61803398875)) * 6.2831853;
 #else
     float phi = interleavedGradientNoise(gl_FragCoord.xy) * 6.2831853;
 #endif
 
-    // Stage 1: Vogel Blocker Search + PCF driven by QualityPreset (4/8 Low-Balanced, 8/16 High, 16/32 Cinematic)
 #ifndef PCSS_BLOCKER_TAPS
 #define PCSS_BLOCKER_TAPS 4
 #endif
@@ -107,49 +123,47 @@ float sampleShadowPCSS(vec3 worldRel, vec3 geomN, vec3 worldLightDir, float Ndot
 #endif
     const int BLOCKER_TAPS = PCSS_BLOCKER_TAPS;
     const int PCF_TAPS = PCSS_PCF_TAPS;
-    float invDistort = clamp(1.0 / max(dFac, 0.2), 1.0, 4.0);
-    float searchRadius = 3.8 * oneTexel * invDistort * 0.38;
-    float blockerDepthSum = 0.0;
+    float searchRadiusNDC = 2.4 * texelNDC;
+    float blockerDistSum = 0.0;
     int blockerCount = 0;
 
-    // Always test exact center texel first so thin 1-block roofs/walls never slip between outer Vogel taps
-    float centerMapZ = textureLod(shadowtex0, clamp(shadowCoord.xy, vec2(0.001), vec2(0.999)), 0.0).r;
-    if (centerMapZ < receiverZ) {
-        blockerDepthSum += centerMapZ;
+    float centerMapZ = textureLod(shadowtex0, clamp(centerUV, vec2(0.001), vec2(0.999)), 0.0).r;
+    if (centerMapZ < centerReceiverZ) {
+        blockerDistSum += (centerReceiverZ - centerMapZ);
         blockerCount++;
     }
     for (int i = 0; i < BLOCKER_TAPS; i++) {
-        vec2 tapUV = clamp(shadowCoord.xy + vogelDiskSample(i, BLOCKER_TAPS, phi) * searchRadius, vec2(0.001), vec2(0.999));
+        vec2 deltaNDC = vogelDiskSample(i, BLOCKER_TAPS, phi) * searchRadiusNDC;
+        vec2 tapUV = clamp(distortShadowNDC(centerNDC.xy + deltaNDC), vec2(0.001), vec2(0.999));
+        float tapReceiverZ = centerReceiverZ + dot(dz_dNDC, deltaNDC);
         float mapZ = textureLod(shadowtex0, tapUV, 0.0).r;
-        if (mapZ < receiverZ) {
-            blockerDepthSum += mapZ;
+        if (mapZ < tapReceiverZ) {
+            blockerDistSum += (tapReceiverZ - mapZ);
             blockerCount++;
         }
     }
 
-    // Early-out: fully lit surface (zero blockers including center) -> crisp & fast
     if (blockerCount == 0) {
+        outThickness = 0.0;
         return 1.0;
     }
 
-    // Stage 2: Physical contact-hardening penumbra radius (capped at 3.4px so PCF never bleeds through 1-block walls)
-    float avgBlockerZ = blockerDepthSum / float(blockerCount);
-    // Depth difference in world meters (ortho Z range = 300m)
-    float blockerDistMeters = max(shadowCoord.z - avgBlockerZ, 0.0) * 300.0;
-    float penumbraTexels = clamp(1.0 + blockerDistMeters * 0.35, 1.0, 3.4);
-    float filterRadius = penumbraTexels * oneTexel * mix(1.0, invDistort * 0.36, 0.55);
+    float blockerDistMeters = (blockerDistSum / float(blockerCount)) * 300.0;
+    outThickness = blockerDistMeters;
+    float penumbraTexels = clamp(0.85 + blockerDistMeters * 0.36, 0.85, 3.2);
+    float filterRadiusNDC = penumbraTexels * texelNDC;
 
-    // Stage 3: Vogel Disk PCF with contact-hardening radius
     float vis = 0.0;
     for (int i = 0; i < PCF_TAPS; i++) {
-        vec2 tapUV = clamp(shadowCoord.xy + vogelDiskSample(i, PCF_TAPS, phi + 1.17) * filterRadius, vec2(0.001), vec2(0.999));
+        vec2 deltaNDC = vogelDiskSample(i, PCF_TAPS, phi + 1.17) * filterRadiusNDC;
+        vec2 tapUV = clamp(distortShadowNDC(centerNDC.xy + deltaNDC), vec2(0.001), vec2(0.999));
+        float tapReceiverZ = centerReceiverZ + dot(dz_dNDC, deltaNDC);
         float mapZ = textureLod(shadowtex0, tapUV, 0.0).r;
-        vis += (receiverZ <= mapZ) ? 1.0 : 0.0;
+        vis += (tapReceiverZ <= mapZ) ? 1.0 : 0.0;
     }
     float shadow = vis * (1.0 / float(PCF_TAPS));
 
-    // Smoothly fade to sky-gated outdoor fallback near shadow frustum boundary (no indoor sun/moon leak)
-    vec2 edgeDist = abs(shadowCoord.xy - 0.5) * 2.0;
+    vec2 edgeDist = abs(centerUV - 0.5) * 2.0;
     float borderFade = 1.0 - smoothstep(0.86, 0.98, max(edgeDist.x, edgeDist.y));
     return mix(outdoorFallback, shadow, borderFade);
 }
@@ -159,7 +173,7 @@ float sampleShadowPCSS(vec3 worldRel, vec3 geomN, vec3 worldLightDir, float Ndot
 // Adds subtle 3D pixel relief up close on stone/wood/bricks without HiDPI underflow.
 // ============================================================================
 vec3 applyBevelMicroNormal(vec3 geomN, vec3 worldRel, vec2 uv, vec2 texSize, vec2 tileMin, vec2 tileMax, bool isPlant) {
-#ifdef AUTO_BEVEL_NORMALS
+#if AUTO_BEVEL_NORMALS == 1
     if (isPlant) return geomN;
     float dist = length(worldRel);
     float nearFade = 1.0 - smoothstep(10.0, 24.0, dist);
@@ -242,14 +256,21 @@ void main() {
     vec2 tileMin = floor(vTexCoord / tileSize) * tileSize + texel * 0.5;
     vec2 tileMax = tileMin + tileSize - texel;
 
-    float aMin = tex.a;
-    aMin = min(aMin, textureLod(Sampler0, clamp(vTexCoord + vec2( 2.0 * texel.x,  2.0 * texel.y), tileMin, tileMax), 0.0).a);
-    aMin = min(aMin, textureLod(Sampler0, clamp(vTexCoord + vec2(-2.0 * texel.x,  2.0 * texel.y), tileMin, tileMax), 0.0).a);
-    aMin = min(aMin, textureLod(Sampler0, clamp(vTexCoord + vec2( 2.0 * texel.x, -2.0 * texel.y), tileMin, tileMax), 0.0).a);
-    aMin = min(aMin, textureLod(Sampler0, clamp(vTexCoord + vec2(-2.0 * texel.x, -2.0 * texel.y), tileMin, tileMax), 0.0).a);
     float chroma = max(albedo.r, max(albedo.g, albedo.b)) - min(albedo.r, min(albedo.g, albedo.b));
-    bool hasCutout = (aMin < 0.5);
-    bool hasFastLeafTint = (abs(geomN.y) < 0.95 && vColor.g > vColor.r * 1.08 && vColor.g > vColor.b * 1.08);
+    // Include side faces AND bottom faces of leaf canopies (geomN.y < 0.95) while excluding solid grass-block tops (geomN.y == +1)
+    bool hasFastLeafTint = (geomN.y < 0.95 && vColor.g > vColor.r * 1.08 && vColor.g > vColor.b * 1.08);
+    // Gate the 4 neighbor alpha taps so stone/dirt/wood/snow/sand/leaves skip 4 textureLod fetches/pixel!
+    bool needCutoutCheck = (chroma > 0.08 && !hasFastLeafTint)
+        || (abs(geomN.y) < 0.5 && vColor.r == vColor.g && vColor.g == vColor.b && vColor.r > 0.95);
+    bool hasCutout = false;
+    if (needCutoutCheck) {
+        float aMin = tex.a;
+        aMin = min(aMin, textureLod(Sampler0, clamp(vTexCoord + vec2( 2.0 * texel.x,  2.0 * texel.y), tileMin, tileMax), 0.0).a);
+        aMin = min(aMin, textureLod(Sampler0, clamp(vTexCoord + vec2(-2.0 * texel.x,  2.0 * texel.y), tileMin, tileMax), 0.0).a);
+        aMin = min(aMin, textureLod(Sampler0, clamp(vTexCoord + vec2( 2.0 * texel.x, -2.0 * texel.y), tileMin, tileMax), 0.0).a);
+        aMin = min(aMin, textureLod(Sampler0, clamp(vTexCoord + vec2(-2.0 * texel.x, -2.0 * texel.y), tileMin, tileMax), 0.0).a);
+        hasCutout = (aMin < 0.5);
+    }
     bool isPlant = (hasCutout && chroma > 0.08) || hasFastLeafTint;
 
     // Strip vanilla Minecraft directional face shading (0.5 / 0.6 / 0.8 / 1.0) and blocky vertex AO
@@ -274,6 +295,7 @@ void main() {
 
     // Micro-beveled shading normal (keep geometric geomN for shadow bias & G-Buffer stability)
     vec3 worldN = applyBevelMicroNormal(geomN, vWorldRel, vTexCoord, texSize, tileMin, tileMax, isPlant);
+    vec3 gbufN = normalize(mix(geomN, worldN, 0.70));
 
     // Physical rain wetness: porous surfaces darken and turn glossy when exposed to sky
     float wetness = 0.0;
@@ -298,29 +320,30 @@ void main() {
     float NdotL_raw = dot(worldN, worldLightDir);
     float NdotL = max(NdotL_raw, 0.0);
 
-    // Gate sun/moon light in completely sealed underground caves (skyLight == 0) while allowing
-    // sunlight streaming through glass windows into roofed indoor rooms (skyLight >= 1) to stay visible
-    float skyShadowGate = smoothstep(0.02, 0.16, vLightmap.y);
+    // Gate sun/moon light only in deep sealed caves (vLightmap.y == 0); let sunlight stream 10+ blocks deep through windows!
+    float skyShadowGate = smoothstep(0.0, 0.08, vLightmap.y);
     float shadow = 0.0;
+    float shadowThickness = 12.0;
     if ((geomNdotL > 0.001 || isPlant) && skyShadowGate > 0.001) {
-        shadow = sampleShadowPCSS(vWorldRel, geomN, worldLightDir, geomNdotL, isPlant, vLightmap.y) * skyShadowGate;
+        shadow = sampleShadowPCSS(vWorldRel, geomN, worldLightDir, geomNdotL, isPlant, vLightmap.y, shadowThickness) * skyShadowGate;
     }
 
     // Keep nights authentically dark & moody while preserving subtle moonlit silhouettes
     float nightSkyLift = mix(1.10, 1.0, smoothstep(-0.10, 0.18, worldSunDir.y));
     vec3 sunLightCol = vSunlight * (sunIntensity * (3.1 * rainClear + 0.30) * nightSkyLift);
-    vec3 directLight = sunLightCol * (NdotL * shadow);
 
-    // Ported Raindio Foliage Subsurface Scattering (forward sun translucency + wrap back-lighting)
+    // Physical Beer-Lambert Optical-Thickness + Dual-Lobe Henyey-Greenstein Foliage Subsurface Scattering
     vec3 plantSSS = vec3(0.0);
-    if (isPlant && vLightmap.y > 0.08) {
-        float viewScatter = clamp(dot(-worldViewDir, worldLightDir), 0.0, 1.0);
-        float forwardSSS = pow(viewScatter, PLANT_SSS_POWER);
+    if (isPlant && vLightmap.y > 0.14) {
+        float cosBack = dot(-worldViewDir, worldLightDir);
+        float hgSharp = (1.0 - 0.72 * 0.72) / (12.5663706 * pow(max(1.0 + 0.72 * 0.72 - 1.44 * cosBack, 0.02), 1.5));
+        float hgBroad = (1.0 - 0.28 * 0.28) / (12.5663706 * pow(max(1.0 + 0.28 * 0.28 - 0.56 * cosBack, 0.02), 1.5));
+        float forwardSSS = clamp(hgSharp * 0.60 + hgBroad * 1.25, 0.0, 2.5);
         float wrapNdotL = clamp((-NdotL_raw + PLANT_SSS_WRAP) / (1.0 + PLANT_SSS_WRAP), 0.0, 1.0);
-        float sideSSS = wrapNdotL * 0.45;
-        vec3 sssColor = pow(max(linearAlbedo, vec3(0.0)), vec3(1.1)) * vec3(1.08, 1.15, 0.85);
-        float sssShadow = mix(shadow, 1.0, 0.08);
-        plantSSS = sssColor * (forwardSSS * 1.15 + sideSSS) * PLANT_SSS_INTENSITY * sunLightCol * sssShadow * pow(vLightmap.y, 1.4);
+        vec3 sssColor = pow(max(linearAlbedo, vec3(0.0)), vec3(0.95)) * vec3(1.14, 1.26, 0.68);
+        float beerTrans = exp(-shadowThickness * 0.75);
+        float sssTrans = max(shadow * 0.60, beerTrans * smoothstep(0.18, 0.68, vLightmap.y));
+        plantSSS = sssColor * (forwardSSS + wrapNdotL * 0.55) * 0.62 * sunLightCol * sssTrans * pow(vLightmap.y, 1.2);
     }
 
     // Directional sky ambient strictly gated by outdoor sky exposure (zero indoor/cave ambient leak)
@@ -334,67 +357,54 @@ void main() {
     vec3 directionalAmb = mix(horizonFill, skyZenithFill, upMask);
     directionalAmb = mix(directionalAmb, groundBounceFill, downMask);
     vec3 skyAmb = directionalAmb * (skyMask * nightSkyLift);
-    // Disable ALL vanilla lighting (zero fake cave ambient, zero vanilla blocklight)
+    // Keep near-field cave/block ambient at zero (all near-field lighting comes from smooth FP16 ReSTIR DI + LPV GI,
+    // with zero 8-bit G-Buffer packing/cancellation!), crossfading smoothly beyond the 60m LPV radius.
     vec3 caveAmb = vec3(0.0);
-    vec3 blockLight = vec3(0.0);
+    float blRaw = clamp(vLightmap.x, 0.0, 1.0);
+    float blCurve = pow(blRaw, 3.4) * 0.95 + pow(blRaw, 1.8) * 0.12;
+    vec3 coolBlockCol = mix(vec3(0.84, 0.90, 1.00), vec3(0.92, 0.97, 1.06), blRaw);
+    float farXZ = smoothstep(52.0, 62.0, length(vWorldRel.xz));
+    float farY  = smoothstep(25.0, 31.0, abs(vWorldRel.y));
+    float farHandoff = max(farXZ, farY);
+    vec3 blockLight = coolBlockCol * (blCurve * farHandoff);
 
-    // Pixel-selective PBR specular & emissive:
-    // Only bright highlight pixels (or rain-wet surfaces) get sharp GGX specular glints;
-    // dull/matte pixels stay rough with zero plastic sheen.
-    vec3 H = normalize(worldLightDir + worldViewDir);
-    float NdotH = max(dot(worldN, H), 0.0);
-    float NdotV = max(dot(worldN, worldViewDir), 0.001);
-    float texLum = luminance(tex.rgb);
-    float peakTex = max(tex.r, max(tex.g, tex.b));
-    float pbrHighlight = max(texLum, peakTex * 0.92);
-    float specBrightMask = smoothstep(0.62, 0.90, pbrHighlight);
-    float baseRough = mix(0.94, 0.18, specBrightMask);
-    float rough = mix(baseRough, 0.14, wetness);
-    float D = chunkD_GGX(NdotH, rough);
-    float G = chunkG_Smith(NdotV, max(NdotL, 0.001), rough);
-    vec3 highlightF0 = mix(vec3(0.04), mix(vec3(0.14), linearAlbedo * 0.65 + vec3(0.18), 0.65), specBrightMask);
-    vec3 F0 = mix(highlightF0, vec3(0.06), wetness);
-    vec3 F = chunkF_Schlick(max(dot(H, worldViewDir), 0.0), F0);
-    // Horizon specular occlusion prevents grazing-angle light leaks on micro-normal edges
-    float horizonOcc = smoothstep(0.0, 0.12, geomNdotL);
-    vec3 spec = (D * G * F) / max(4.0 * NdotV * max(NdotL, 0.001), 0.001);
-    float specGate = max(specBrightMask * 1.15, wetness);
-    spec = min(spec, vec3(2.8)) * vSunlight * (NdotL * shadow * horizonOcc * sunIntensity * mix(rainClear, 0.55, wetness) * specGate);
-    if (isPlant && rainStrength < 0.1) {
-        spec *= 0.10;
+    // Defer direct sunlight to composite3 (encoded in negative fragData0.a = -(shadow + 1.0))
+    // so zero G-Buffer addition/subtraction or 8-bit quantization ever touches opaque terrain!
+    vec3 color = linearAlbedo * (skyAmb + caveAmb + blockLight) + plantSSS;
+
+    // Strict true-emitter isolation + texture-preserving HDR emission:
+    //   1) True emissive blocks have uniform vertex lightmap (fwidth == 0) at exact quantized level 15 or 14.
+    //   2) Tile-chromaticity gate rejects achromatic stone/diorite/snow/quartz faces directly behind sloping flowing lava
+    //      (which inherit UV2.x = 240 from the adjacent lava cell), while preserving Sea Lanterns (teal prismarine border),
+    //      Glowstone, Lava, Shroomlight, Froglights, Torches, and unshaded End Rods.
+    float lmGrad = fwidth(vLightmap.x);
+    bool isExactLevel15 = (vLightmap.x > 0.996) && (lmGrad < 0.00025);
+    bool isExactLevel14 = (abs(vLightmap.x - 0.9333333) < 0.004) && (lmGrad < 0.00025);
+    if (emissive > 0.001 && (isExactLevel15 || isExactLevel14)) {
+        float texLum = luminance(tex.rgb);
+        float peakTex = max(tex.r, max(tex.g, tex.b));
+        float minTex = min(tex.r, min(tex.g, tex.b));
+        float texSat = peakTex - minTex;
+
+        vec3 tileBorderA = textureLod(Sampler0, tileMin + texel * 1.5, 0.0).rgb;
+        vec3 tileBorderB = textureLod(Sampler0, tileMin + texel * 5.5, 0.0).rgb;
+        float satA = max(tileBorderA.r, max(tileBorderA.g, tileBorderA.b)) - min(tileBorderA.r, min(tileBorderA.g, tileBorderA.b));
+        float satB = max(tileBorderB.r, max(tileBorderB.g, tileBorderB.b)) - min(tileBorderB.r, min(tileBorderB.g, tileBorderB.b));
+        float maxTileSat = max(texSat, max(satA, satB));
+        bool isUnshadedRod = (absN.y < 0.5 && vColor.r > 0.97 && vColor.g > 0.97 && vColor.b > 0.97 && peakTex > 0.86);
+        float emitterTileGate = isUnshadedRod ? 1.0 : smoothstep(0.055, 0.13, maxTileSat);
+
+        float fullEmitter = isExactLevel15 ? 1.0 : 0.0;
+        float coreMask = smoothstep(0.62, 0.90, peakTex) * smoothstep(0.45, 0.82, texLum);
+        float flameChromaGate = isUnshadedRod ? 1.0 : smoothstep(0.16, 0.34, texSat);
+        float pixelEmissiveMask = emitterTileGate * coreMask * mix(flameChromaGate, 1.0, fullEmitter);
+        // Contrast-preserving curve keeps Sea Lantern / Glowstone / Lava pixel-art details crisp instead of flat white
+        vec3 detailEmissive = pow(max(linearAlbedo, vec3(0.0)), vec3(1.42));
+        float emGain = isExactLevel15 ? 1.35 : 2.85;
+        color += detailEmissive * (emissive * pixelEmissiveMask * emGain);
     }
 
-    vec3 color = linearAlbedo * (directLight + skyAmb + caveAmb + blockLight) + plantSSS + spec;
-
-    // Pixel-selective emissive with local 8-tap texel glow spill:
-    // Bright emissive pixels glow vividly, while adjacent non-emissive crevices/frames
-    // are naturally illuminated by neighboring glowing texels instead of turning pitch black.
-    if (emissive > 0.001) {
-        float pixelEmissiveMask = smoothstep(0.58, 0.86, peakTex) * smoothstep(0.42, 0.78, texLum);
-        float emLum = luminance(linearAlbedo);
-        vec3 vividEmissive = max(vec3(emLum) + (linearAlbedo - vec3(emLum)) * 1.25, vec3(0.0));
-        color += vividEmissive * (emissive * pixelEmissiveMask * 3.0);
-
-        // Gather local surface illumination from 8 neighboring texels on the same 16x16 block face
-        const vec2 spillOffsets[8] = vec2[8](
-            vec2( 1.0,  0.0), vec2(-1.0,  0.0), vec2( 0.0,  1.0), vec2( 0.0, -1.0),
-            vec2( 2.0,  1.0), vec2(-2.0,  1.0), vec2( 2.0, -1.0), vec2(-2.0, -1.0)
-        );
-        vec3 neighborGlow = vec3(0.0);
-        for (int i = 0; i < 8; i++) {
-            vec3 nTex = textureLod(Sampler0, clamp(vTexCoord + spillOffsets[i] * texel, tileMin, tileMax), 0.0).rgb;
-            float nPeak = max(nTex.r, max(nTex.g, nTex.b));
-            float nLum = luminance(nTex);
-            float nMask = smoothstep(0.52, 0.84, nPeak) * smoothstep(0.38, 0.75, nLum);
-            neighborGlow += pow(max(nTex, vec3(0.0)), vec3(2.1)) * nMask;
-        }
-        neighborGlow *= (1.0 / 8.0);
-        color += linearAlbedo * (neighborGlow * 1.65 + vec3(0.14)) * (emissive * (1.0 - pixelEmissiveMask * 0.75));
-    }
-
-    fragData0 = vec4(max(color, vec3(0.0)), albedo.a);
-    // Write blended micro-bevel normal to colortex1 so point lights & LPV reveal 3D brick/stone relief
-    vec3 gbufN = normalize(mix(geomN, worldN, 0.70));
+    fragData0 = vec4(max(color, vec3(0.0)), -(clamp(shadow, 0.0, 1.0) + 1.0));
     fragData1 = vec4(octEncode(gbufN), 0.0, vLightmap.y);
     fragData2 = vec4(clamp(linearAlbedo, vec3(0.0), vec3(1.0)), 1.0);
 }

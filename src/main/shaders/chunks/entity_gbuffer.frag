@@ -44,34 +44,42 @@ vec3 entityF_Schlick(float cosTheta, vec3 F0) {
     return F0 + (1.0 - F0) * pow(clamp(1.0 - cosTheta, 0.0, 1.0), 5.0);
 }
 
-// Same contact-hardening PCSS as chunk_terrain.frag so entity shadows match terrain seamlessly
+vec2 distortEntityShadowNDC(vec2 ndcXY) {
+    float l = length(ndcXY);
+    vec2 d = (l > 0.00001) ? (ndcXY / (l * 0.8 + 0.2)) : (ndcXY / 0.2);
+    return d * 0.5 + 0.5;
+}
+
+// Same Receiver-Plane Depth Bias PCSS as chunk_terrain.frag so entity shadows have zero acne stripes
 float sampleShadowPCSS(vec3 worldRel, vec3 geomN, float NdotL, float skyLight) {
     vec4 baseClip = shadowProjection * shadowModelView * vec4(worldRel, 1.0);
-    float baseL = length(baseClip.xy / max(abs(baseClip.w), 1e-5));
+    vec3 baseNDC = baseClip.xyz / max(abs(baseClip.w), 1e-5);
+    float baseL = length(baseNDC.xy);
     float distortFactor = (baseL > 0.00001) ? (baseL * 0.8 + 0.2) : 0.2;
-    float texelScale = clamp(distortFactor * distortFactor * 3.2, 0.30, 1.75);
+
+    float oneTexelUV = 1.0 / max(SHADOW_MAP_RES, 512.0);
+    float texelNDC = 2.0 * oneTexelUV * max(distortFactor, distortFactor * distortFactor * 5.0);
+    float worldTexel = 120.0 * texelNDC;
 
     float slopeSin = sqrt(max(0.0, 1.0 - NdotL * NdotL));
-    vec3 biasedPos = worldRel + geomN * ((0.010 + 0.020 * slopeSin) * texelScale);
+    vec3 biasedPos = worldRel + geomN * clamp(worldTexel * (0.55 + 0.45 * slopeSin), 0.018, 0.14);
 
     vec4 shadowClip = shadowProjection * shadowModelView * vec4(biasedPos, 1.0);
-    vec3 shadowNDC = shadowClip.xyz / max(abs(shadowClip.w), 1e-5);
+    vec3 centerNDC = shadowClip.xyz / max(abs(shadowClip.w), 1e-5);
+    vec2 centerUV = distortEntityShadowNDC(centerNDC.xy);
 
-    float l = length(shadowNDC.xy);
-    float dFac = (l > 0.00001) ? (l * 0.8 + 0.2) : 0.2;
-    shadowNDC.xy /= dFac;
-
-    vec3 shadowCoord = vec3(shadowNDC.xy * 0.5 + 0.5, shadowNDC.z);
     float outdoorFallback = smoothstep(0.45, 0.85, skyLight);
-    if (shadowCoord.x < 0.002 || shadowCoord.x > 0.998 ||
-        shadowCoord.y < 0.002 || shadowCoord.y > 0.998 ||
-        shadowCoord.z < 0.0005 || shadowCoord.z > 0.9995) {
+    if (centerUV.x < 0.002 || centerUV.x > 0.998 ||
+        centerUV.y < 0.002 || centerUV.y > 0.998 ||
+        centerNDC.z < 0.0005 || centerNDC.z > 0.9995) {
         return outdoorFallback;
     }
 
-    float oneTexel = 1.0 / max(SHADOW_MAP_RES, 512.0);
-    float baseBias = (0.00008 + 0.00015 * slopeSin) * texelScale;
-    float receiverZ = shadowCoord.z - baseBias;
+    vec3 nLS = mat3(shadowModelView) * geomN;
+    float safeNz = max(nLS.z, 0.14);
+    vec2 dz_dNDC = clamp(vec2(nLS.x, -nLS.y) / (2.5 * safeNz), vec2(-3.2), vec2(3.2));
+    float quantBias = 0.00010 + texelNDC * (0.35 + 1.15 * length(dz_dNDC));
+    float centerReceiverZ = centerNDC.z - quantBias;
 
 #if defined(TAA_ENABLED) && TAA_ENABLED == 1
     float phi = fract(interleavedGradientNoise(gl_FragCoord.xy) + fract(float(frameCounter & 1023) * 0.61803398875)) * 6.2831853;
@@ -87,21 +95,22 @@ float sampleShadowPCSS(vec3 worldRel, vec3 geomN, float NdotL, float skyLight) {
 #endif
     const int BLOCKER_TAPS = PCSS_BLOCKER_TAPS;
     const int PCF_TAPS = PCSS_PCF_TAPS;
-    float invDistort = clamp(1.0 / max(dFac, 0.2), 1.0, 4.0);
-    float searchRadius = 3.8 * oneTexel * invDistort * 0.38;
-    float blockerDepthSum = 0.0;
+    float searchRadiusNDC = 2.4 * texelNDC;
+    float blockerDistSum = 0.0;
     int blockerCount = 0;
 
-    float centerMapZ = textureLod(shadowtex0, clamp(shadowCoord.xy, vec2(0.001), vec2(0.999)), 0.0).r;
-    if (centerMapZ < receiverZ) {
-        blockerDepthSum += centerMapZ;
+    float centerMapZ = textureLod(shadowtex0, clamp(centerUV, vec2(0.001), vec2(0.999)), 0.0).r;
+    if (centerMapZ < centerReceiverZ) {
+        blockerDistSum += (centerReceiverZ - centerMapZ);
         blockerCount++;
     }
     for (int i = 0; i < BLOCKER_TAPS; i++) {
-        vec2 tapUV = clamp(shadowCoord.xy + vogelDiskSample(i, BLOCKER_TAPS, phi) * searchRadius, vec2(0.001), vec2(0.999));
+        vec2 deltaNDC = vogelDiskSample(i, BLOCKER_TAPS, phi) * searchRadiusNDC;
+        vec2 tapUV = clamp(distortEntityShadowNDC(centerNDC.xy + deltaNDC), vec2(0.001), vec2(0.999));
+        float tapReceiverZ = centerReceiverZ + dot(dz_dNDC, deltaNDC);
         float mapZ = textureLod(shadowtex0, tapUV, 0.0).r;
-        if (mapZ < receiverZ) {
-            blockerDepthSum += mapZ;
+        if (mapZ < tapReceiverZ) {
+            blockerDistSum += (tapReceiverZ - mapZ);
             blockerCount++;
         }
     }
@@ -110,20 +119,21 @@ float sampleShadowPCSS(vec3 worldRel, vec3 geomN, float NdotL, float skyLight) {
         return 1.0;
     }
 
-    float avgBlockerZ = blockerDepthSum / float(blockerCount);
-    float blockerDistMeters = max(shadowCoord.z - avgBlockerZ, 0.0) * 300.0;
-    float penumbraTexels = clamp(1.0 + blockerDistMeters * 0.35, 1.0, 3.4);
-    float filterRadius = penumbraTexels * oneTexel * mix(1.0, invDistort * 0.36, 0.55);
+    float blockerDistMeters = (blockerDistSum / float(blockerCount)) * 300.0;
+    float penumbraTexels = clamp(0.85 + blockerDistMeters * 0.36, 0.85, 3.2);
+    float filterRadiusNDC = penumbraTexels * texelNDC;
 
     float vis = 0.0;
     for (int i = 0; i < PCF_TAPS; i++) {
-        vec2 tapUV = clamp(shadowCoord.xy + vogelDiskSample(i, PCF_TAPS, phi + 1.17) * filterRadius, vec2(0.001), vec2(0.999));
+        vec2 deltaNDC = vogelDiskSample(i, PCF_TAPS, phi + 1.17) * filterRadiusNDC;
+        vec2 tapUV = clamp(distortEntityShadowNDC(centerNDC.xy + deltaNDC), vec2(0.001), vec2(0.999));
+        float tapReceiverZ = centerReceiverZ + dot(dz_dNDC, deltaNDC);
         float mapZ = textureLod(shadowtex0, tapUV, 0.0).r;
-        vis += (receiverZ <= mapZ) ? 1.0 : 0.0;
+        vis += (tapReceiverZ <= mapZ) ? 1.0 : 0.0;
     }
     float shadow = vis * (1.0 / float(PCF_TAPS));
 
-    vec2 edgeDist = abs(shadowCoord.xy - 0.5) * 2.0;
+    vec2 edgeDist = abs(centerUV - 0.5) * 2.0;
     float borderFade = 1.0 - smoothstep(0.86, 0.98, max(edgeDist.x, edgeDist.y));
     return mix(outdoorFallback, shadow, borderFade);
 }
@@ -196,27 +206,30 @@ void main() {
     vec3 caveAmb = vec3(0.0);
     vec3 blockLight = vec3(0.0);
 
-    // Pixel-selective GGX PBR specular & emissive (only high-brightness pixels glint/glow)
+    // Clean physical dielectric + rain-wetness GGX PBR specular (coherent with terrain, zero bright-texel confetti)
     vec3 H = normalize(worldLightDir + worldViewDir);
     float NdotH = max(dot(worldN, H), 0.0);
     float NdotV = max(dot(worldN, worldViewDir), 0.001);
     float texLum = luminance(tex.rgb);
     float peakTex = max(tex.r, max(tex.g, tex.b));
-    float pbrHighlight = max(texLum, peakTex * 0.92);
-    float specBrightMask = smoothstep(0.62, 0.90, pbrHighlight);
-    float baseRough = mix(0.94, 0.20, specBrightMask);
-    float rough = mix(baseRough, 0.16, wetness);
+    float rough = mix(0.72, 0.16, wetness);
     float D = entityD_GGX(NdotH, rough);
     float G = entityG_Smith(NdotV, max(NdotL, 0.001), rough);
-    vec3 highlightF0 = mix(vec3(0.04), mix(vec3(0.14), linearAlbedo * 0.65 + vec3(0.18), 0.65), specBrightMask);
-    vec3 F0 = mix(highlightF0, vec3(0.06), wetness);
+    vec3 F0 = mix(vec3(0.04), vec3(0.06), wetness);
     vec3 F = entityF_Schlick(max(dot(H, worldViewDir), 0.0), F0);
     float horizonOcc = smoothstep(0.0, 0.12, NdotL);
     vec3 spec = (D * G * F) / max(4.0 * NdotV * max(NdotL, 0.001), 0.001);
-    float specGate = max(specBrightMask * 1.15, wetness);
-    spec = min(spec, vec3(2.6)) * vSunlight * (NdotL * shadow * horizonOcc * sunIntensity * mix(rainClear, 0.55, wetness) * specGate);
+    float specWeight = mix(0.24, 0.92, wetness);
+    spec = min(spec, vec3(1.8)) * vSunlight * (NdotL * shadow * horizonOcc * sunIntensity * mix(rainClear, 0.55, wetness) * specWeight);
 
-    vec3 color = linearAlbedo * (directLight + skyAmb + caveAmb + blockLight) + spec;
+    // Subtle warm organic / skin Subsurface Scattering
+    float backRim = pow(clamp(dot(-worldViewDir, worldLightDir), 0.0, 1.0), 3.2) * pow(1.0 - NdotV, 1.4);
+    float skinWrap = clamp((dot(worldN, worldLightDir) + 0.45) / 1.45, 0.0, 1.0) * (1.0 - NdotL * 0.78);
+    vec3 skinSssTint = mix(vec3(1.12, 0.48, 0.32), vec3(1.04, 0.90, 0.82), smoothstep(0.68, 0.94, peakTex));
+    float outdoorSssGate = smoothstep(0.28, 0.78, vLightmap.y);
+    vec3 entitySSS = linearAlbedo * skinSssTint * sunLightCol * ((skinWrap * 0.22 + backRim * 0.44) * mix(0.35, 1.0, shadow) * outdoorSssGate);
+
+    vec3 color = linearAlbedo * (directLight + skyAmb + caveAmb + blockLight) + spec + entitySSS;
     if (emissive > 0.001) {
         float pixelEmissiveMask = smoothstep(0.58, 0.86, peakTex) * smoothstep(0.42, 0.78, texLum);
         float emLum = luminance(linearAlbedo);

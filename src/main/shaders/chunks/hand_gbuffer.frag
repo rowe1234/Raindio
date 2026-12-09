@@ -117,6 +117,13 @@ vec3 agxDefaultContrastApprox(vec3 x) {
            - 0.00232;
 }
 
+vec3 agxPunchyLook(vec3 val) {
+    const vec3 lw = vec3(0.2126, 0.7152, 0.0722);
+    float luma = dot(val, lw);
+    val = pow(max(val, vec3(0.0)), vec3(1.18));
+    return max(vec3(luma) + 1.18 * (val - vec3(luma)), vec3(0.0));
+}
+
 vec3 AgXFilmic(vec3 x) {
     const float minEv = -12.47393;
     const float maxEv =   4.026069;
@@ -125,6 +132,7 @@ vec3 AgXFilmic(vec3 x) {
     v = (v - minEv) / (maxEv - minEv);
     v = agxDefaultContrastApprox(v);
     v = AGX_OUTSET * v;
+    v = agxPunchyLook(clamp(v, 0.0, 1.0));
     return clamp(v, 0.0, 1.0);
 }
 
@@ -215,27 +223,29 @@ void main() {
     vec3 heldLightFill = handEmissiveColorAndStrength.rgb * (heldEmissiveStrength * 0.65);
     vec3 caveAmb = vec3(0.008, 0.010, 0.014);
 
-    // Pixel-selective GGX PBR specular (bright/metallic pixels glint smoothly)
+    // Clean physical dielectric + rain-wetness GGX PBR specular (zero bright-pixel plastic speckles on held blocks)
     vec3 H = normalize(worldLightDir + worldViewDir);
     float NdotH = max(dot(worldN, H), 0.0);
     float NdotV = max(dot(worldN, worldViewDir), 0.001);
     float texLum = luminance(tex.rgb);
     float peakTex = max(tex.r, max(tex.g, tex.b));
-    float pbrHighlight = max(texLum, peakTex * 0.92);
-    float specBrightMask = smoothstep(0.62, 0.90, pbrHighlight);
-    float baseRough = mix(0.92, 0.22, specBrightMask);
-    float rough = mix(baseRough, 0.16, wetness);
+    float rough = mix(0.70, 0.16, wetness);
     float D = handD_GGX(NdotH, rough);
     float G = handG_Smith(NdotV, max(rawNdotL, 0.001), rough);
-    vec3 highlightF0 = mix(vec3(0.04), mix(vec3(0.14), linearAlbedo * 0.65 + vec3(0.18), 0.65), specBrightMask);
-    vec3 F0 = mix(highlightF0, vec3(0.06), wetness);
+    vec3 F0 = mix(vec3(0.04), vec3(0.06), wetness);
     vec3 F = handF_Schlick(max(dot(H, worldViewDir), 0.0), F0);
     float horizonOcc = smoothstep(0.0, 0.12, rawNdotL);
     vec3 spec = (D * G * F) / max(4.0 * NdotV * max(rawNdotL, 0.001), 0.001);
-    float specGate = max(specBrightMask * 1.15, wetness);
-    spec = min(spec, vec3(2.2)) * vSunlight * (rawNdotL * shadow * horizonOcc * sunIntensity * mix(rainClear, 0.55, wetness) * specGate);
+    float specWeight = mix(0.24, 0.90, wetness);
+    spec = min(spec, vec3(1.6)) * vSunlight * (rawNdotL * shadow * horizonOcc * sunIntensity * mix(rainClear, 0.55, wetness) * specWeight);
 
-    vec3 hdr = linearAlbedo * (directLight + skyAmb + caveAmb + blockLight + heldLightFill) + spec;
+    // Warm organic / skin Subsurface Scattering on first-person hand & backlit held organic items
+    float handBackRim = pow(clamp(dot(-worldViewDir, worldLightDir), 0.0, 1.0), 3.0) * pow(1.0 - NdotV, 1.3);
+    float handWrap = clamp((dot(worldN, worldLightDir) + 0.50) / 1.50, 0.0, 1.0) * (1.0 - rawNdotL * 0.78);
+    float handSssVis = mix(0.52, 1.0, shadow) * smoothstep(0.20, 0.72, vLightmap.y);
+    vec3 handSSS = linearAlbedo * vec3(1.16, 0.48, 0.30) * sunLightCol * ((handWrap * 0.30 + handBackRim * 0.58) * handSssVis);
+
+    vec3 hdr = linearAlbedo * (directLight + skyAmb + caveAmb + blockLight + heldLightFill) + spec + handSSS;
 
     // Emissive pixel boost when holding glowing blocks/items (glowstone, lanterns, torches, etc.)
     if (heldEmissiveStrength > 0.01) {
@@ -260,13 +270,12 @@ void main() {
         exposure = mix(indoorExp, outdoorExp, smoothstep(0.05, 0.85, eyeSky)) * EXPOSURE * rainDarken;
     }
 
-    // Match AgX Filmic Tonemap + Shinkai Split-Toning (composite5.frag)
+    // Match AgX + Punchy Look Filmic Tonemap (composite5.frag)
     vec3 result = AgXFilmic(max(hdr, vec3(0.0)) * exposure);
-    result = pow(max(result, vec3(0.0)), vec3(1.05));
 
     float luma = luminance(result);
-    vec3 shadowTint = vec3(0.90, 0.96, 1.07);
-    vec3 highlightTint = vec3(1.02, 1.00, 0.97);
+    vec3 shadowTint = vec3(0.95, 0.98, 1.04);
+    vec3 highlightTint = vec3(1.01, 1.00, 0.98);
     result *= mix(shadowTint, highlightTint, smoothstep(0.14, 0.74, luma));
 
     // Match Color Grading (final.frag)

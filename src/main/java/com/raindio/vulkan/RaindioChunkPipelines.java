@@ -68,14 +68,17 @@ public final class RaindioChunkPipelines implements AutoCloseable {
     private boolean compiledTaaEnabled = true;
     private int compiledPcssBlocker = -1;
     private int compiledPcssPcf = -1;
+    private boolean compiledMicroNormals = false;
 
     public void ensureCompiled(CommandEncoder encoder, RaindioConfig config) {
         int shadowResolution = config.shadowResolution;
         boolean taaEnabled = config.taaEnabled;
         int pcssBlocker = config.pcssBlockerTaps;
         int pcssPcf = config.pcssPcfTaps;
+        boolean microNormals = config.microNormalBump;
         if (initialized && compiledShadowRes == shadowResolution && compiledTaaEnabled == taaEnabled
-                && compiledPcssBlocker == pcssBlocker && compiledPcssPcf == pcssPcf) {
+                && compiledPcssBlocker == pcssBlocker && compiledPcssPcf == pcssPcf
+                && compiledMicroNormals == microNormals) {
             return;
         }
         GpuDevice device = RenderSystem.tryGetDevice();
@@ -91,6 +94,7 @@ public final class RaindioChunkPipelines implements AutoCloseable {
         this.compiledTaaEnabled = taaEnabled;
         this.compiledPcssBlocker = pcssBlocker;
         this.compiledPcssPcf = pcssPcf;
+        this.compiledMicroNormals = microNormals;
 
         this.shadowCutoutSingle = buildAndCache(device, "chunks/chunk_shadow", "_cutout_single", false,
                 RenderPipelines.SOLID_TERRAIN,
@@ -203,6 +207,7 @@ public final class RaindioChunkPipelines implements AutoCloseable {
         b.withShaderDefine("TAA_ENABLED", compiledTaaEnabled ? 1 : 0);
         b.withShaderDefine("PCSS_BLOCKER_TAPS", compiledPcssBlocker);
         b.withShaderDefine("PCSS_PCF_TAPS", compiledPcssPcf);
+        b.withShaderDefine("AUTO_BEVEL_NORMALS", compiledMicroNormals ? 1 : 0);
         if (multidraw) {
             b.withShaderDefine("MULTIDRAW_TERRAIN");
         }
@@ -248,15 +253,12 @@ public final class RaindioChunkPipelines implements AutoCloseable {
                 (shadowChunkSections != null ? shadowChunkSections : chunkSections);
         PipelineCache previousCache = RenderSystem.setCurrentPipelineCache(pipelineCache);
         try {
-            // 1. Shadow Pass (shadowcolor0 + shadowtex0): full shadow-culled chunks (no camera/cave culling) + real-time entities
+            // 1. Shadow Pass (shadowcolor0 + shadowtex0): full shadow-culled chunks + real-time entities
             try (RenderPass shadowPass = att.beginShadowPass(encoder)) {
                 shadowPass.setUniform("FrameUniforms", uniforms.frameBuffer());
                 if (RenderSystem.getGlobalSettingsUniform() != null) {
                     shadowPass.setUniform("Globals", RenderSystem.getGlobalSettingsUniform());
                 }
-                // Always render shadow pass double-sided (withCull(false), matching Iris/OptiFine)
-                // because Minecraft chunk meshes are single-sided hollow shells where culling backfaces
-                // removes downward-facing cave ceilings and causes cave light leaks & shadow twitching.
                 shadowAccessor.raindio$renderLayers(
                         ChunkSectionLayerGroup.OPAQUE.layers(),
                         att.nearestClampSampler(),

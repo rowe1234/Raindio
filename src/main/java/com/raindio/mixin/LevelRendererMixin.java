@@ -188,7 +188,8 @@ public abstract class LevelRendererMixin {
         Matrix4f shadowMV = RaindioFrameController.INSTANCE.uniforms().shadowModelView();
         float d = RaindioPipelineSpec.SHADOW_DISTANCE;
         float zFar = d * 2.5f; // 300.0m ortho Z span matching shadowProjection
-        double maxDist = d + 14.0; // 16x16x16 half-diagonal ~= 13.86m
+        // Allow sunward mountains up to 1.5*d (180m) along the sun ray to cast shadows (bounded strictly by the 3-axis frustum test below)
+        double maxDist = d * 1.5 + 16.0;
         double maxDistSq = maxDist * maxDist;
 
         double camX = cameraState.pos.x;

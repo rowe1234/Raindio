@@ -1,17 +1,12 @@
 #version 450
 
 // ============================================================================
-// Raindio Native Vulkan Compute — SEUS PTGI-Style Hybrid Ray-Traced Reflections
-//   Stage 1 (Primary): Viewport-Clipped Full-Render-Distance (320m+ / far) Reverse-Z
-//                      Screen-Space Raymarch (72 adaptive steps + 6-step binary refinement)
-//                      using exact texelFetch(colortex0) on verified non-water scene pixels
-//                      -> razor-sharp per-pixel block textures, leaves, shadows & zero white bleed!
-//   Stage 2 (Fallback): Seamless 2-Level Cascaded 3D World-Space Voxel RT (ONLY when ray exits
-//                      viewport or passes behind an occluder!)
-//                      - LOD 0 (0..31m): 1m Voxel DDA + 4x4x4 Sub-Voxels + 16x16 procedural block grain
-//                                        + authentic grass-side dirt/overhang + LPV GI + Shadow
-//                      - LOD 1 (31..124m): 4m Macro-Voxel Clipmap + Real-Time Shadow + Atmospheric blend
-//   Stage 3 (Sky):     Horizon-tamed Physical Atmosphere Sky LUT + Fast Volumetric Clouds Reflection
+// Raindio Native Vulkan Compute — 3D World-Space Ray-Traced Reflections
+//   - Cascaded 3D World-Space Voxel RT + Live Minecraft Block Texture Atlas:
+//       * LOD 0 (0..64m): 1m Voxel DDA + 4x4x4 Sub-Voxels + Live Block Atlas + LPV GI + Shadow
+//       * LOD 1 (64..124m): 2m Macro-Voxel Clipmap + Real-Time Shadow + Atmospheric blend
+//   - Optional Apple M3/M4/M5+ Metal Hardware RT BVH acceleration
+//   - Horizon-tamed Physical Atmosphere Sky LUT + Volumetric Cloud Reflections
 //   - Preserves colortex9.a (GTAO) untouched!
 // ============================================================================
 
@@ -52,6 +47,13 @@ struct HwRayDesc {
 layout(std430, set = 0, binding = 22) writeonly buffer HwRayOutBuf {
     HwRayDesc rays[];
 } uHwRays;
+
+layout(push_constant) uniform HwRtPushConstants {
+    mat4 hwViewProj;
+    vec4 hwCamPosAndState; // xyz = traced frame cameraPosition, w = state (0=invalid, 1=warming up, 2=ready)
+} pc;
+
+shared uint sTileActive;
 
 // Provide compute-shader equivalent of gl_FragCoord for lib/clouds.glsl dither
 #define gl_FragCoord vec4(vec2(gl_GlobalInvocationID.xy) + 0.5, 0.0, 1.0)
@@ -109,13 +111,13 @@ vec2 viewToScreenUV(vec3 viewPos) {
 }
 
 // Sample the LIVE Minecraft Block Texture Atlas (uBlockAtlas) using palette-indexed face UVs!
-// Produces 100% authentic 16x16 (or HD resource pack) block textures in off-screen 3D RT reflections.
-vec3 sampleRealBlockAtlasAlbedo(uint paletteId, vec3 fallbackAlbedo, vec3 hitWorldPos, vec3 hitNormal, bool isLeaf) {
+// Produces crisp, alias-free block textures in 3D RT reflections with distance mip LOD + safe atlas margin.
+vec3 sampleRealBlockAtlasAlbedo(uint paletteId, vec3 fallbackAlbedo, vec3 hitWorldPos, vec3 hitNormal, bool isLeaf, float hitDist) {
     if (paletteId > 0u && paletteId < 1024u) {
         bool isTopFace = (abs(hitNormal.y) > 0.5);
         vec4 uvRect = texelFetch(uBlockPaletteLut, ivec2(int(paletteId), isTopFace ? 0 : 1), 0);
         if (uvRect.z > 1e-6 && uvRect.w > 1e-6) {
-            // Compute right-side-up [0, 1]^2 local UV on the hit block face
+            // Compute right-side-up [0, 1]^2 local UV on the hit block face (nudged safely inside face interior)
             vec2 fuv;
             if (isTopFace) {
                 fuv = fract(hitWorldPos.xz);
@@ -124,9 +126,10 @@ vec3 sampleRealBlockAtlasAlbedo(uint paletteId, vec3 fallbackAlbedo, vec3 hitWor
             } else {
                 fuv = vec2(fract(hitWorldPos.x), 1.0 - fract(hitWorldPos.y));
             }
-            fuv = clamp(fuv, vec2(0.002), vec2(0.998));
+            fuv = clamp(fuv, vec2(0.035), vec2(0.965));
             vec2 atlasUV = uvRect.xy + fuv * uvRect.zw;
-            vec4 tex = textureLod(uBlockAtlas, atlasUV, 0.0);
+            float mip = clamp(log2(max(hitDist, 1.0) * 0.16), 0.0, 2.0);
+            vec4 tex = textureLod(uBlockAtlas, atlasUV, mip);
 
             // Convert sRGB block texture to linear space matching chunk_terrain.frag (pow 2.1)
             vec3 linCol = pow(max(tex.rgb, vec3(0.001)), vec3(2.1));
@@ -140,182 +143,13 @@ vec3 sampleRealBlockAtlasAlbedo(uint paletteId, vec3 fallbackAlbedo, vec3 hitWor
                 linCol *= linTint;
             }
 
-            if (isLeaf && tex.a < 0.45) {
-                linCol *= 0.35;
+            if (isLeaf) {
+                linCol *= mix(0.45, 1.0, smoothstep(0.25, 0.70, tex.a));
             }
             return max(linCol, vec3(0.01));
         }
     }
     return max(fallbackAlbedo, vec3(0.015));
-}
-
-// ============================================================================
-// Stage 1: SEUS PTGI-Style Viewport-Clipped Full-Render-Distance Screen-Space Trace
-//   - Clips (uv0 -> uv1) to [0.001, 0.999]^2 BEFORE stepping so ZERO steps are wasted off-screen!
-//   - Perspective-correct Reverse-Z march up to max(far * 1.15, 320m), 72 steps + 6-step binary refine
-//   - Strict texelFetch(colortex0) on verified non-water, non-sky scene pixels -> ZERO white bleed!
-//   - Sets needsVoxelFallback=true ONLY when ray exits viewport or passes behind an occluder
-// ============================================================================
-vec4 traceScreenSpacePrimary(
-    vec3 startViewPos, vec3 reflectViewDir, vec3 realSunDir,
-    ivec2 fullSize, float dither, bool isWaterSurface,
-    out bool needsVoxelFallback
-) {
-    needsVoxelFallback = true;
-
-    // Reject rays pointing strongly back toward camera -> needs 3D voxel fallback
-    if (reflectViewDir.z > 0.72) return vec4(0.0);
-
-    vec3 p0 = startViewPos + reflectViewDir * (0.06 + 0.03 * dither);
-    if (p0.z >= -0.05) return vec4(0.0);
-
-    float maxRayDist = max(far * 1.15, 320.0);
-    if (reflectViewDir.z > 0.001) {
-        maxRayDist = min(maxRayDist, (-0.12 - p0.z) / reflectViewDir.z);
-    }
-    if (maxRayDist <= 0.10) return vec4(0.0);
-
-    vec3 p1 = p0 + reflectViewDir * maxRayDist;
-    vec2 uv0 = viewToScreenUV(p0);
-    vec2 uv1 = viewToScreenUV(p1);
-
-    if (uv0.x <= 0.001 || uv0.x >= 0.999 || uv0.y <= 0.001 || uv0.y >= 0.999) {
-        return vec4(0.0);
-    }
-
-    // Clip 2D screen-space segment (uv0 -> uv1) against [0.001, 0.999]^2 so all 72 steps stay on-screen!
-    vec2 dUV = uv1 - uv0;
-    float tClip = 1.0;
-    if (dUV.x > 1e-6)       tClip = min(tClip, (0.999 - uv0.x) / dUV.x);
-    else if (dUV.x < -1e-6) tClip = min(tClip, (0.001 - uv0.x) / dUV.x);
-    if (dUV.y > 1e-6)       tClip = min(tClip, (0.999 - uv0.y) / dUV.y);
-    else if (dUV.y < -1e-6) tClip = min(tClip, (0.001 - uv0.y) / dUV.y);
-    tClip = clamp(tClip, 0.0, 1.0);
-    bool rayExitedViewport = (tClip < 0.995) || (reflectViewDir.z > 0.001);
-
-    vec2 uvEnd = mix(uv0, uv1, tClip);
-    float screenLen = length((uvEnd - uv0) * vec2(fullSize));
-    if (screenLen < 1.0) {
-        needsVoxelFallback = rayExitedViewport;
-        return vec4(0.0);
-    }
-
-    // Dense screen-space stride (4..7px) so hills, trees & shoreline banks are never skipped
-    float targetStride = mix(4.0, 7.0, smoothstep(8.0, 55.0, -p0.z));
-    int steps = clamp(int(ceil(screenLen / targetStride)), 16, 72);
-    float invSteps = 1.0 / float(steps);
-
-    float invZ0 = 1.0 / (-p0.z);
-    float invZ1 = 1.0 / (-p1.z);
-
-    float prevT = 0.0;
-    float prevRayZ = p0.z;
-    bool passedBehindOccluder = false;
-
-    for (int i = 1; i <= 72; i++) {
-        if (i > steps) break;
-
-        float t = ((float(i) - 0.5 + 0.5 * dither) * invSteps) * tClip;
-        vec2 uv = mix(uv0, uv1, t);
-
-        float rayZ = -1.0 / max(mix(invZ0, invZ1, t), 1e-6);
-        ivec2 px = clamp(ivec2(uv * vec2(fullSize)), ivec2(0), fullSize - ivec2(1));
-        float rawD = texelFetch(depthtex0, px, 0).r;
-
-        if (isSceneDepth(rawD)) {
-            vec3 sv = ScreenToView(uv, rawD);
-            if (-sv.z < 0.35) {
-                passedBehindOccluder = true;
-                prevT = t;
-                prevRayZ = rayZ;
-                continue;
-            }
-
-            float diff = sv.z - rayZ;
-            float stepZ = abs(rayZ - prevRayZ);
-            float maxThickness = clamp(stepZ * 2.1 + 0.25 + abs(rayZ) * 0.025, 0.28, 32.0);
-
-            if (diff > -0.06 && diff < maxThickness) {
-                int hitMat = int(texelFetch(colortex1, px, 0).z * 255.0 + 0.5);
-                if (isWaterSurface && isMatWater(hitMat)) {
-                    prevT = t;
-                    prevRayZ = rayZ;
-                    continue;
-                }
-
-                // 6-step binary refinement with strict Reverse-Z sky-depth guard
-                float lo = prevT;
-                float hi = t;
-                vec2 hitUV = uv;
-                ivec2 hitPx = px;
-                float hitDepth = rawD;
-                float hitRayZ = rayZ;
-
-                for (int j = 0; j < 6; j++) {
-                    float mid = 0.5 * (lo + hi);
-                    vec2 midUV = mix(uv0, uv1, mid);
-                    float midRayZ = -1.0 / max(mix(invZ0, invZ1, mid), 1e-6);
-                    ivec2 midPx = clamp(ivec2(midUV * vec2(fullSize)), ivec2(0), fullSize - ivec2(1));
-                    float midD = texelFetch(depthtex0, midPx, 0).r;
-
-                    if (isSceneDepth(midD)) {
-                        int midMat = int(texelFetch(colortex1, midPx, 0).z * 255.0 + 0.5);
-                        if (!(isWaterSurface && isMatWater(midMat))) {
-                            vec3 midSv = ScreenToView(midUV, midD);
-                            if (-midSv.z >= 0.35 && midSv.z > midRayZ) {
-                                hi = mid;
-                                hitUV = midUV;
-                                hitPx = midPx;
-                                hitDepth = midD;
-                                hitRayZ = midRayZ;
-                                continue;
-                            }
-                        }
-                    }
-                    lo = mid;
-                }
-
-                if (!isSceneDepth(hitDepth)) {
-                    prevT = t;
-                    prevRayZ = rayZ;
-                    continue;
-                }
-                int finalMat = int(texelFetch(colortex1, hitPx, 0).z * 255.0 + 0.5);
-                if (isWaterSurface && isMatWater(finalMat)) {
-                    prevT = t;
-                    prevRayZ = rayZ;
-                    continue;
-                }
-
-                vec3 finalSv = ScreenToView(hitUV, hitDepth);
-                float depthErr = abs(finalSv.z - hitRayZ);
-                if (depthErr > maxThickness * 1.65) {
-                    passedBehindOccluder = true;
-                    prevT = t;
-                    prevRayZ = rayZ;
-                    continue;
-                }
-
-                vec3 hitColor = max(vec3(0.0), texelFetch(colortex0, hitPx, 0).rgb);
-                hitColor = applyTerrainFogCompute(hitColor, finalSv, realSunDir);
-
-                float edgeX = smoothstep(0.0, 0.035, hitUV.x) * (1.0 - smoothstep(0.965, 1.0, hitUV.x));
-                float edgeY = smoothstep(0.0, 0.035, hitUV.y) * (1.0 - smoothstep(0.955, 1.0, hitUV.y));
-                float alpha = clamp(edgeX * edgeY, 0.0, 1.0);
-                needsVoxelFallback = (alpha < 0.995);
-                return vec4(hitColor, alpha);
-            } else if (diff >= maxThickness) {
-                passedBehindOccluder = true;
-            }
-        }
-
-        prevT = t;
-        prevRayZ = rayZ;
-    }
-
-    // If ray stayed on-screen all the way to far without hitting or passing behind anything, it saw open sky!
-    needsVoxelFallback = rayExitedViewport || passedBehindOccluder;
-    return vec4(0.0);
 }
 
 vec2 shadowDistortUV(vec2 ndcXY) {
@@ -336,10 +170,13 @@ float sampleShadowAtWorldRel(vec3 worldRel, vec3 hitNormal) {
     return (sNDC.z - 0.0015 <= mapZ) ? 1.0 : 0.0;
 }
 
+const ivec3 VOXEL_MASK_DIM = ivec3(127, 63, 127);
+const vec3  LPV_INV_DIM    = vec3(1.0 / 128.0, 1.0 / 64.0, 1.0 / 128.0);
+
 vec3 sampleLpvAtAirPos(vec3 airWorldPos, vec3 hitNormal) {
     vec3 absRel = abs(airWorldPos - cameraPosition);
-    if (max(absRel.x, max(absRel.y, absRel.z)) > 30.0) return vec3(0.0);
-    vec3 lpvUV = fract(airWorldPos / 64.0);
+    if (max(absRel.x, absRel.z) > 60.0 || absRel.y > 30.0) return vec3(0.0);
+    vec3 lpvUV = fract(airWorldPos * LPV_INV_DIM);
     vec4 shR = textureLod(uLpvShR, lpvUV, 0.0);
     vec4 shG = textureLod(uLpvShG, lpvUV, 0.0);
     vec4 shB = textureLod(uLpvShB, lpvUV, 0.0);
@@ -361,7 +198,7 @@ bool hitSubVoxelRefl(ivec3 cell, vec3 startP, vec3 rayDir, vec3 invDir, ivec3 st
     outSubNormal = -rayDir;
     outHitT = tEnter;
     if (tExit <= tEnter) return false;
-    uvec2 bits = texelFetch(uSubVoxelMask, cell & 63, 0).rg;
+    uvec2 bits = texelFetch(uSubVoxelMask, cell & VOXEL_MASK_DIM, 0).rg;
     if ((bits.x | bits.y) == 0u) return false;
 
     vec3 localP = clamp((startP + rayDir * (tEnter + 0.002) - vec3(cell)) * 4.0, vec3(0.0), vec3(3.999));
@@ -401,7 +238,7 @@ bool hitSubVoxelRefl(ivec3 cell, vec3 startP, vec3 rayDir, vec3 invDir, ivec3 st
     return false;
 }
 
-// Stage 2a — LOD 0: 1m-Exact 64-Step 3D Voxel DDA (0..31m radius)
+// Stage 2a — LOD 0: 1m-Exact 3D Voxel DDA (0..62m XZ, 0..31m Y)
 bool traceVoxelReflectionLod0(
     vec3 startWorldPos, vec3 rayDir, vec3 realSunDir, vec3 worldLightDir,
     vec3 skyCol, vec3 sunCol, float sunInt, float skyLightFactor,
@@ -412,7 +249,7 @@ bool traceVoxelReflectionLod0(
     outExitT = 0.0;
 
     vec3 absStart = abs(startWorldPos - cameraPosition);
-    if (max(absStart.x, max(absStart.y, absStart.z)) > 30.5) {
+    if (max(absStart.x, absStart.z) > 61.5 || absStart.y > 30.5) {
         return false;
     }
 
@@ -450,12 +287,12 @@ bool traceVoxelReflectionLod0(
         outExitT = tCurr;
         vec3 hitWorldPos = startWorldPos + rayDir * tCurr;
         vec3 hitRel = hitWorldPos - cameraPosition;
-        if (max(abs(hitRel.x), max(abs(hitRel.y), abs(hitRel.z))) > 31.0) {
+        if (max(abs(hitRel.x), abs(hitRel.z)) > 62.0 || abs(hitRel.y) > 31.0) {
             outTransmittance = transmittance;
             return false;
         }
 
-        ivec3 tc = cell & 63;
+        ivec3 tc = cell & VOXEL_MASK_DIM;
         uint mask = texelFetch(uVoxelMask, tc, 0).r & 0x7Fu;
         vec4 em = texelFetch(uEmissiveTex, tc, 0);
 
@@ -469,7 +306,7 @@ bool traceVoxelReflectionLod0(
             bool isLeaf = (mask == 19u);
             uint palId = texelFetch(uVoxelPalette, tc, 0).r;
             vec3 baseAlbedo = max(em.rgb, isLeaf ? vec3(0.05, 0.18, 0.04) : vec3(0.08));
-            vec3 albedo = sampleRealBlockAtlasAlbedo(palId, baseAlbedo, hitWorldPos, hitNormal, isLeaf);
+            vec3 albedo = sampleRealBlockAtlasAlbedo(palId, baseAlbedo, hitWorldPos, hitNormal, isLeaf, tCurr);
 
             float rawNdotL = dot(hitNormal, worldLightDir);
             float NdotL = isLeaf ? clamp((rawNdotL + 0.45) / 1.45, 0.0, 1.0) : max(rawNdotL, 0.0);
@@ -496,7 +333,7 @@ bool traceVoxelReflectionLod0(
                 vec3 subHitRel = subHitPos - cameraPosition;
                 uint palId = texelFetch(uVoxelPalette, tc, 0).r;
                 vec3 rawSub = (em.r + em.g + em.b > 0.02) ? em.rgb : vec3(0.34, 0.32, 0.30);
-                vec3 albedo = sampleRealBlockAtlasAlbedo(palId, rawSub, subHitPos, subN, false);
+                vec3 albedo = sampleRealBlockAtlasAlbedo(palId, rawSub, subHitPos, subN, false, subT);
                 float NdotL = max(dot(subN, worldLightDir), 0.0);
                 float sh = (NdotL > 0.001) ? sampleShadowAtWorldRel(subHitRel, subN) : 0.0;
                 vec3 direct = sunCol * (sunInt * (2.6 * rainClear + 0.20) * NdotL * sh);
@@ -577,7 +414,7 @@ bool traceFarVoxelReflectionLod1(
                 bool isLeaf = (fv.a > 0.56);
                 uint farPalId = texelFetch(uFarPalette, tc, 0).r;
                 vec3 baseAlbedo = max(fv.rgb, isLeaf ? vec3(0.05, 0.18, 0.04) : vec3(0.08));
-                vec3 albedo = sampleRealBlockAtlasAlbedo(farPalId, baseAlbedo, hitWorldPos, hitNormal, isLeaf);
+                vec3 albedo = sampleRealBlockAtlasAlbedo(farPalId, baseAlbedo, hitWorldPos, hitNormal, isLeaf, worldDist);
 
                 float rawNdotL = dot(hitNormal, worldLightDir);
                 float NdotL = clamp((rawNdotL + (isLeaf ? 0.50 : 0.25)) / (isLeaf ? 1.50 : 1.25), 0.0, 1.0);
@@ -596,42 +433,105 @@ bool traceFarVoxelReflectionLod1(
     return false;
 }
 
-void main() {
-    ivec2 outSize = imageSize(uReflOut);
-    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
-    if (gid.x >= outSize.x || gid.y >= outSize.y) return;
-
-    ivec2 hwSize = max(textureSize(uHwRtHitTex, 0), ivec2(1));
-    ivec2 hwGid = clamp((gid * hwSize) / max(outSize, ivec2(1)), ivec2(0), hwSize - ivec2(1));
-    ivec2 hwRepGid = (hwGid * outSize) / hwSize;
-    bool isHwEmitter = (gid == hwRepGid);
-    uint hwRayIdx = uint(hwGid.y * hwSize.x + hwGid.x);
-
-    float existingGTAO = texelFetch(colortex9In, gid, 0).a;
-    vec2 uv = (vec2(gid) + 0.5) / vec2(max(outSize, ivec2(1)));
-    ivec2 fullSize = max(textureSize(depthtex0, 0), ivec2(1));
-    ivec2 fullPx = clamp(ivec2(uv * vec2(fullSize)), ivec2(0), fullSize - ivec2(1));
-    float rawDepth = texelFetch(depthtex0, fullPx, 0).r;
-    if (!isSceneDepth(rawDepth)) {
-        if (isHwEmitter) uHwRays.rays[hwRayIdx].dirAndActive = vec4(0.0);
-        imageStore(uReflOut, gid, vec4(0.0, 0.0, 0.0, existingGTAO));
-        return;
+vec3 computeSkyFallback(
+    vec3 reflectWorldDir, vec3 realSunDir,
+    float nightDim, float skyLightFactor,
+    bool isWater, bool underwater
+) {
+    if (isWater && underwater) {
+        float depthGrad = saturate(-reflectWorldDir.y * 0.5 + 0.5);
+        vec3 uCol = mix(vec3(0.022, 0.165, 0.148), vec3(0.012, 0.095, 0.088), depthGrad) * nightDim;
+        return uCol * mix(0.28, 1.0, skyLightFactor);
     }
 
-    vec4 c1 = texelFetch(colortex1, fullPx, 0);
-    int blockId = int(c1.z * 255.0 + 0.5);
-    float skyLightData = c1.a;
-    bool isWater = isMatWater(blockId);
-    bool isGlass = isMatTranslucentNonWater(blockId);
+    vec3 skyReflDir = normalize(vec3(reflectWorldDir.x, max(reflectWorldDir.y, 0.03), reflectWorldDir.z));
+    vec3 skyRefl = sampleSkyLUT(skyReflDir);
+
+    if (skyLightFactor > 0.10 && skyReflDir.y > 0.03) {
+        vec3 skyZenithLUT  = sampleSkyLUT(vec3(0.0, 0.95, 0.0));
+        vec3 skyHorizonLUT = sampleSkyLUT(normalize(vec3(skyReflDir.x, 0.10, skyReflDir.z)));
+        vec3 skySunSideLUT = sampleSkyLUT(normalize(vec3(realSunDir.x, max(realSunDir.y, 0.08), realSunDir.z)));
+        vec4 volCloud = traceVolumetricClouds(
+            skyReflDir, realSunDir, skyRefl, skyZenithLUT, skyHorizonLUT, skySunSideLUT,
+            realSunDir.y, saturate(rainStrength), frameTimeCounter, false
+        );
+        skyRefl = skyRefl * volCloud.a + volCloud.rgb;
+    }
+
+    if (isWater) {
+        vec3 upperSky = sampleSkyLUT(normalize(vec3(skyReflDir.x, max(skyReflDir.y + 0.30, 0.34), skyReflDir.z)));
+        float horizonMask = 1.0 - smoothstep(0.02, 0.26, skyReflDir.y);
+        skyRefl = mix(skyRefl, upperSky * 0.88, horizonMask * 0.55);
+        skyRefl = skyRefl / (vec3(1.0) + skyRefl * 0.34);
+        skyRefl *= mix(0.74, 0.96, smoothstep(0.0, 0.30, skyReflDir.y));
+        skyRefl *= mix(1.0, 0.70, saturate(rainStrength));
+    }
+    vec3 indoorAmbient = vec3(0.004, 0.008, 0.014) * nightDim;
+    return mix(indoorAmbient, skyRefl, skyLightFactor);
+}
+
+void main() {
+    if (gl_LocalInvocationIndex == 0u) {
+        sTileActive = 0u;
+    }
+    barrier();
+
+    ivec2 outSize = imageSize(uReflOut);
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    bool inBounds = (gid.x < outSize.x && gid.y < outSize.y);
+
+    bool isReflective = false;
+    bool isWater = false;
+    bool isGlass = false;
+    bool isWetFloor = false;
     bool underwater = (isEyeInWater == 1);
+    float existingGTAO = 1.0;
+    vec2 uv = vec2(0.0);
+    ivec2 fullSize = ivec2(1);
+    float rawDepth = 0.0;
+    vec3 geomWorldN = vec3(0.0, 1.0, 0.0);
+    float skyLightData = 0.0;
+    bool isHwEmitter = false;
+    uint hwRayIdx = 0u;
 
-    vec3 geomWorldN = octDecode(c1.rg);
-    bool isWetFloor = (!isWater && !isGlass && !underwater && rainStrength > 0.01
-                       && geomWorldN.y > 0.45 && skyLightData > 0.60);
+    bool hwRtEnabled = (pc.hwCamPosAndState.w >= 0.0);
+    if (inBounds) {
+        if (hwRtEnabled) {
+            ivec2 hwSize = max(textureSize(uHwRtHitTex, 0), ivec2(1));
+            ivec2 hwGid = clamp((gid * hwSize) / max(outSize, ivec2(1)), ivec2(0), hwSize - ivec2(1));
+            ivec2 hwRepGid = (hwGid * outSize) / hwSize;
+            isHwEmitter = (gid == hwRepGid);
+            hwRayIdx = uint(hwGid.y * hwSize.x + hwGid.x);
+        }
 
-    if (!isWater && !isGlass && !isWetFloor) {
-        if (isHwEmitter) uHwRays.rays[hwRayIdx].dirAndActive = vec4(0.0);
-        imageStore(uReflOut, gid, vec4(0.0, 0.0, 0.0, existingGTAO));
+        existingGTAO = texelFetch(colortex9In, gid, 0).a;
+        uv = (vec2(gid) + 0.5) / vec2(max(outSize, ivec2(1)));
+        fullSize = max(textureSize(depthtex0, 0), ivec2(1));
+        ivec2 fullPx = clamp(ivec2(uv * vec2(fullSize)), ivec2(0), fullSize - ivec2(1));
+        rawDepth = texelFetch(depthtex0, fullPx, 0).r;
+
+        if (isSceneDepth(rawDepth)) {
+            vec4 c1 = texelFetch(colortex1, fullPx, 0);
+            int blockId = int(c1.z * 255.0 + 0.5);
+            skyLightData = c1.a;
+            isWater = isMatWater(blockId);
+            isGlass = isMatTranslucentNonWater(blockId);
+            geomWorldN = octDecode(c1.rg);
+            isWetFloor = (!isWater && !isGlass && !underwater && rainStrength > 0.01
+                          && geomWorldN.y > 0.45 && skyLightData > 0.60);
+            isReflective = (isWater || isGlass || isWetFloor);
+        }
+
+        if (!isReflective) {
+            if (isHwEmitter) uHwRays.rays[hwRayIdx].dirAndActive = vec4(0.0);
+            imageStore(uReflOut, gid, vec4(0.0, 0.0, 0.0, existingGTAO));
+        } else {
+            atomicOr(sTileActive, 1u);
+        }
+    }
+
+    barrier();
+    if (sTileActive == 0u || !inBounds || !isReflective) {
         return;
     }
 
@@ -667,119 +567,133 @@ void main() {
     vec3 startWorldPos = worldPos + flatWorldN * (isWater ? 0.06 : 0.05);
 
     // =========================================================================
-    // Stage 1: Viewport-Clipped Full-Render-Distance Primary Screen-Space Trace
+    // Pure 3D World-Space Ray-Traced Reflections (Zero SSR raymarch / zero edge fade!)
     // =========================================================================
     vec4 ssrHit = vec4(0.0);
     bool needsVoxelFallback = true;
-    if (!underwater || !isWater) {
-        ssrHit = traceScreenSpacePrimary(
-            viewPos, reflectViewDir, realSunDir, fullSize, dither, isWater, needsVoxelFallback
-        );
-    }
+    bool nearScreenEdge = false;
 
-    // Emit compact HW RT reflection ray matching textureSize(uHwRtHitTex, 0) (<=640x360)
+    // Emit compact HW RT reflection ray when optional Metal HW RT is enabled
     if (isHwEmitter) {
-        bool emitActive = (ssrHit.a < 0.995) && needsVoxelFallback;
         uHwRays.rays[hwRayIdx].originAndTMax = vec4(startWorldPos, 128.0);
-        uHwRays.rays[hwRayIdx].dirAndActive  = vec4(reflectWorldDir, emitActive ? 1.0 : 0.0);
+        uHwRays.rays[hwRayIdx].dirAndActive  = vec4(reflectWorldDir, 1.0);
     }
 
     vec3 reflection;
-    if (ssrHit.a >= 0.995) {
-        reflection = ssrHit.rgb;
-    } else {
-        // =====================================================================
-        // Stage 3 (Precomputed): Horizon-Tamed Sky LUT + Volumetric Clouds
-        // =====================================================================
-        vec3 skyFallback;
-        if (isWater && underwater) {
-            float depthGrad = saturate(-reflectWorldDir.y * 0.5 + 0.5);
-            skyFallback = mix(vec3(0.022, 0.165, 0.148), vec3(0.012, 0.095, 0.088), depthGrad) * nightDim;
-            skyFallback *= mix(0.28, 1.0, skyLightFactor);
-        } else {
-            vec3 skyReflDir = normalize(vec3(reflectWorldDir.x, max(reflectWorldDir.y, 0.03), reflectWorldDir.z));
-            vec3 skyRefl = sampleSkyLUT(skyReflDir);
+    {
+        vec3 fallbackRefl = vec3(0.0);
+        bool resolvedFallback = false;
 
-            if (skyLightFactor > 0.10 && skyReflDir.y > 0.03) {
-                vec3 skyZenithLUT  = sampleSkyLUT(vec3(0.0, 0.95, 0.0));
-                vec3 skyHorizonLUT = sampleSkyLUT(normalize(vec3(skyReflDir.x, 0.10, skyReflDir.z)));
-                vec3 skySunSideLUT = sampleSkyLUT(normalize(vec3(realSunDir.x, max(realSunDir.y, 0.08), realSunDir.z)));
-                vec4 volCloud = traceVolumetricClouds(
-                    skyReflDir, realSunDir, skyRefl, skyZenithLUT, skyHorizonLUT, skySunSideLUT,
-                    realSunDir.y, saturate(rainStrength), frameTimeCounter, false
-                );
-                skyRefl = skyRefl * volCloud.a + volCloud.rgb;
-            }
-
-            if (isWater) {
-                vec3 upperSky = sampleSkyLUT(normalize(vec3(skyReflDir.x, max(skyReflDir.y + 0.30, 0.34), skyReflDir.z)));
-                float horizonMask = 1.0 - smoothstep(0.02, 0.26, skyReflDir.y);
-                skyRefl = mix(skyRefl, upperSky * 0.88, horizonMask * 0.55);
-                skyRefl = skyRefl / (vec3(1.0) + skyRefl * 0.34);
-                skyRefl *= mix(0.74, 0.96, smoothstep(0.0, 0.30, skyReflDir.y));
-                skyRefl *= mix(1.0, 0.70, saturate(rainStrength));
-            }
-            vec3 indoorAmbient = vec3(0.004, 0.008, 0.014) * nightDim;
-            skyFallback = mix(indoorAmbient, skyRefl, skyLightFactor);
-        }
-
-        vec3 fallbackRefl = skyFallback;
         // =====================================================================
-        // Stage 2: Apple M3/M4/M5+ Metal Hardware RT Complete Takeover (0% software voxel DDA)
-        //          -> Automatic Vulkan Voxel RT Fallback on M1/M2/Windows/Linux (hwHit.a == 0.0)
+        // Stage 2: Apple M3/M4/M5+ Metal Hardware RT Complete Takeover
+        //          -> Automatic Vulkan Voxel RT Fallback during warmup / disocclusion / non-M3
         // =====================================================================
         if (needsVoxelFallback) {
-            // Reproject to previous frame UV for zero-stall 1-frame-pipelined Metal Hardware RT hit buffer
-            vec3 prevWorldRel = worldPos - previousCameraPosition;
-            vec4 prevClip = gbufferPreviousProjection * (gbufferPreviousModelView * vec4(prevWorldRel, 1.0));
-            vec2 hwUV = uv;
-            if (prevClip.w > 1e-4) {
-                vec2 reproj = (prevClip.xy / prevClip.w) * 0.5 + 0.5;
-                if (reproj.x > 0.002 && reproj.x < 0.998 && reproj.y > 0.002 && reproj.y < 0.998) {
-                    hwUV = reproj;
+            // Exact pose reprojection matching the historical frame stored in uHwRtHitTex
+            vec2 hwUV = vec2(-1.0);
+            float hwState = pc.hwCamPosAndState.w;
+            if (hwState > 0.5) {
+                vec3 histRel = worldPos - pc.hwCamPosAndState.xyz;
+                vec4 histClip = pc.hwViewProj * vec4(histRel, 1.0);
+                if (histClip.w > 1e-4) {
+                    vec2 reproj = (histClip.xy / histClip.w) * 0.5 + 0.5;
+                    if (reproj.x > -0.015 && reproj.x < 1.015 && reproj.y > -0.015 && reproj.y < 1.015) {
+                        hwUV = clamp(reproj, vec2(0.001), vec2(0.999));
+                    }
                 }
             }
 
-            vec4 hwHit = textureLod(uHwRtHitTex, hwUV, 0.0);
-            if (hwHit.a > 1.5) {
-                // Hardware RT confirmed open sky miss (hitValid == 2.0): completely bypass all software voxel DDA!
-                fallbackRefl = skyFallback;
-            } else if (hwHit.a > 0.5 && hwHit.r > 0.05) {
-                // Hardware RT triangle hit from Apple M3 / M4 / M5+ Metal BVH/TLAS!
-                uint packedFlags = uint(hwHit.g + 0.5);
-                uint normId = packedFlags & 7u;
-                bool isLeaf = ((packedFlags >> 3u) & 1u) != 0u;
-                float emLevel = float((packedFlags >> 4u) & 255u) * (1.0 / 255.0);
-                uint palId = uint(hwHit.b + 0.5);
+            ivec2 hwSizeTex = max(textureSize(uHwRtHitTex, 0), ivec2(1));
+            vec4 hwHit = (hwUV.x >= 0.0) ? textureLod(uHwRtHitTex, hwUV, 0.0) : vec4(0.0);
+            uint hwMetaWord = uint(max(hwHit.a, 0.0) + 0.5);
+            uint hitValid = (hwMetaWord >> 18u) & 3u;
 
-                const vec3 FACE_NORMALS[6] = vec3[6](
-                    vec3( 1.0,  0.0,  0.0), vec3(-1.0,  0.0,  0.0),
-                    vec3( 0.0,  1.0,  0.0), vec3( 0.0, -1.0,  0.0),
-                    vec3( 0.0,  0.0,  1.0), vec3( 0.0,  0.0, -1.0)
-                );
-                vec3 hitNormal = FACE_NORMALS[min(normId, 5u)];
-                vec3 hitWorldPos = startWorldPos + reflectWorldDir * hwHit.r;
-                vec3 hitRel = hitWorldPos - cameraPosition;
-
-                vec3 albedo = sampleRealBlockAtlasAlbedo(palId, isLeaf ? vec3(0.05, 0.18, 0.04) : vec3(0.18), hitWorldPos, hitNormal, isLeaf);
-                if (emLevel > 0.20) {
-                    fallbackRefl = albedo * (1.5 + emLevel * 3.5);
-                } else {
-                    float rainClear = 1.0 - saturate(rainStrength);
-                    float rawNdotL = dot(hitNormal, worldLightDir);
-                    float NdotL = isLeaf ? clamp((rawNdotL + 0.45) / 1.45, 0.0, 1.0) : max(rawNdotL, 0.0);
-                    float sh = (NdotL > 0.001) ? sampleShadowAtWorldRel(hitRel, hitNormal) : 0.0;
-                    vec3 direct = sunCol * (sunInt * (2.6 * rainClear + 0.20) * NdotL * sh);
-                    if (isLeaf && sh > 0.1) direct += sunCol * (sunInt * 0.24 * rainClear * sh);
-                    vec3 lpvIrr = sampleLpvAtAirPos(hitWorldPos + hitNormal * 0.48, hitNormal);
-                    vec3 skyAmb = skyCol * (mix(0.14, 0.28, saturate(hitNormal.y * 0.5 + 0.5)) * skyLightFactor);
-                    vec3 hitViewPos = (gbufferModelView * vec4(hitRel, 1.0)).xyz;
-                    vec3 lit = applyTerrainFogCompute(albedo * (direct + skyAmb + lpvIrr * 1.15), hitViewPos, realSunDir);
-                    float farFade = smoothstep(96.0, 126.0, hwHit.r);
-                    fallbackRefl = mix(lit, skyFallback, farFade);
+            // Rescue 1-texel SSR-boundary or edge-disocclusion gaps from immediate HW RT neighbors
+            if (hitValid == 0u && hwUV.x >= 0.0 && hwState > 0.5) {
+                ivec2 basePx = clamp(ivec2(hwUV * vec2(hwSizeTex)), ivec2(0), hwSizeTex - 1);
+                const ivec2 OFFSETS[4] = ivec2[4](ivec2(1, 0), ivec2(-1, 0), ivec2(0, 1), ivec2(0, -1));
+                float bestAlign = 0.85;
+                bool foundSky = false;
+                for (int n = 0; n < 4; n++) {
+                    ivec2 nPx = clamp(basePx + OFFSETS[n], ivec2(0), hwSizeTex - 1);
+                    vec4 cand = texelFetch(uHwRtHitTex, nPx, 0);
+                    uint cMeta = uint(max(cand.a, 0.0) + 0.5);
+                    uint cVal = (cMeta >> 18u) & 3u;
+                    if (cVal == 1u) {
+                        vec3 cVec = cand.rgb - startWorldPos;
+                        float cLenSq = dot(cVec, cVec);
+                        if (cLenSq > 0.0025) {
+                            float align = dot(cVec * inversesqrt(cLenSq), reflectWorldDir);
+                            if (align > bestAlign) {
+                                bestAlign = align;
+                                hwHit = cand;
+                                hwMetaWord = cMeta;
+                                hitValid = 1u;
+                            }
+                        }
+                    } else if (cVal == 2u) {
+                        foundSky = true;
+                    }
                 }
-            } else {
-                // Standard Vulkan Voxel RT Fallback (non-M3 / M1 / M2 / Windows / Linux / miss)
+                if (hitValid == 0u && foundSky && hwState > 1.5) {
+                    hitValid = 2u;
+                }
+            }
+
+            if (hitValid == 2u && hwState > 1.5) {
+                // Confirmed open sky miss -> evaluate Stage 3 sky/cloud LUT
+                fallbackRefl = computeSkyFallback(reflectWorldDir, realSunDir, nightDim, skyLightFactor, isWater, underwater);
+                resolvedFallback = true;
+            } else if (hitValid == 1u) {
+                // Exact world-space hit point from Apple M3 / M4 / M5+ Metal BVH/TLAS!
+                vec3 hitWorldPos = hwHit.rgb;
+                vec3 toHit = hitWorldPos - startWorldPos;
+                float hwDist = length(toHit);
+                float dirAlign = (hwDist > 0.05) ? dot(toHit / hwDist, reflectWorldDir) : 0.0;
+                // Re-trace close shoreline ripples in 0ms LOD 0 only if steep motion/ripple invalidated old angle
+                bool dirCoherent = (hwDist >= 22.0) || (dirAlign >= 0.88);
+                if (hwDist > 0.05 && dirCoherent) {
+                    uint palId    = hwMetaWord & 0x3FFu;
+                    uint normId   = (hwMetaWord >> 10u) & 7u;
+                    bool isLeaf   = ((hwMetaWord >> 13u) & 1u) != 0u;
+                    float emLevel = float((hwMetaWord >> 14u) & 15u) * (1.0 / 15.0);
+
+                    const vec3 FACE_NORMALS[6] = vec3[6](
+                        vec3( 1.0,  0.0,  0.0), vec3(-1.0,  0.0,  0.0),
+                        vec3( 0.0,  1.0,  0.0), vec3( 0.0, -1.0,  0.0),
+                        vec3( 0.0,  0.0,  1.0), vec3( 0.0,  0.0, -1.0)
+                    );
+                    vec3 hitNormal = FACE_NORMALS[min(normId, 5u)];
+                    vec3 hitRel = hitWorldPos - cameraPosition;
+
+                    vec3 albedo = sampleRealBlockAtlasAlbedo(palId, isLeaf ? vec3(0.05, 0.18, 0.04) : vec3(0.18), hitWorldPos, hitNormal, isLeaf, hwDist);
+                    if (emLevel > 0.20) {
+                        fallbackRefl = albedo * (1.5 + emLevel * 3.5);
+                    } else {
+                        float rainClear = 1.0 - saturate(rainStrength);
+                        float rawNdotL = dot(hitNormal, worldLightDir);
+                        float NdotL = isLeaf ? clamp((rawNdotL + 0.45) / 1.45, 0.0, 1.0) : max(rawNdotL, 0.0);
+                        float sh = (NdotL > 0.001) ? sampleShadowAtWorldRel(hitRel, hitNormal) : 0.0;
+                        vec3 direct = sunCol * (sunInt * (2.6 * rainClear + 0.20) * NdotL * sh);
+                        if (isLeaf && sh > 0.1) direct += sunCol * (sunInt * 0.24 * rainClear * sh);
+                        vec3 lpvIrr = sampleLpvAtAirPos(hitWorldPos + hitNormal * 0.48, hitNormal);
+                        vec3 skyAmb = skyCol * (mix(0.14, 0.28, saturate(hitNormal.y * 0.5 + 0.5)) * skyLightFactor);
+                        vec3 hitViewPos = (gbufferModelView * vec4(hitRel, 1.0)).xyz;
+                        vec3 lit = applyTerrainFogCompute(albedo * (direct + skyAmb + lpvIrr * 1.15), hitViewPos, realSunDir);
+                        float farFade = smoothstep(96.0, 126.0, hwDist);
+                        if (farFade > 0.001) {
+                            vec3 skyFallback = computeSkyFallback(reflectWorldDir, realSunDir, nightDim, skyLightFactor, isWater, underwater);
+                            fallbackRefl = mix(lit, skyFallback, farFade);
+                        } else {
+                            fallbackRefl = lit;
+                        }
+                    }
+                    resolvedFallback = true;
+                }
+            }
+
+            if (!resolvedFallback) {
+                // Standard Vulkan Voxel RT Fallback (non-M3 / warmup / close ripple disocclusion)
                 vec3 rtColor, transmittance;
                 float exitT;
                 bool hitLod0 = traceVoxelReflectionLod0(
@@ -790,16 +704,27 @@ void main() {
 
                 if (hitLod0) {
                     fallbackRefl = rtColor;
+                    resolvedFallback = true;
                 } else {
-                    vec3 farColor;
-                    bool hitLod1 = traceFarVoxelReflectionLod1(
-                        startWorldPos, reflectWorldDir, exitT, realSunDir, worldLightDir,
-                        skyCol, sunCol, sunInt, skyLightFactor, skyFallback,
-                        farColor
-                    );
+                    vec3 skyFallback = computeSkyFallback(reflectWorldDir, realSunDir, nightDim, skyLightFactor, isWater, underwater);
+                    bool hitLod1 = false;
+                    vec3 farColor = vec3(0.0);
+                    // Only trace LOD 1 far clipmap when software far voxels are actively maintained (hwState <= 1.5)
+                    if (hwState <= 1.5) {
+                        hitLod1 = traceFarVoxelReflectionLod1(
+                            startWorldPos, reflectWorldDir, exitT, realSunDir, worldLightDir,
+                            skyCol, sunCol, sunInt, skyLightFactor, skyFallback,
+                            farColor
+                        );
+                    }
                     fallbackRefl = (hitLod1 ? farColor : skyFallback) * transmittance;
+                    resolvedFallback = true;
                 }
             }
+        }
+
+        if (!resolvedFallback) {
+            fallbackRefl = computeSkyFallback(reflectWorldDir, realSunDir, nightDim, skyLightFactor, isWater, underwater);
         }
 
         reflection = mix(fallbackRefl, ssrHit.rgb, ssrHit.a);

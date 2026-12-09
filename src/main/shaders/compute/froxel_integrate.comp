@@ -1,0 +1,41 @@
+#version 450
+
+// ============================================================================
+// Raindio Native Vulkan Compute — Froxel Front-to-Back Volumetric Integration
+//   - Walks z = 0..63 along each (fx, fy) screen ray
+//   - Accumulates physically weighted in-scattered local point-light radiance
+// ============================================================================
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+const ivec3 FROXEL_DIM  = ivec3(160, 90, 64);
+const float FROXEL_NEAR = 0.45;
+const float FROXEL_FAR  = 48.0;
+const float FROXEL_LOG_RATIO = log(FROXEL_FAR / FROXEL_NEAR);
+
+layout(set = 0, binding = 0) uniform sampler3D uScatterFroxel;
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image3D uIntegratedFroxel;
+
+float froxelSliceToDepth(float slice) {
+    return FROXEL_NEAR * exp((slice / float(FROXEL_DIM.z)) * FROXEL_LOG_RATIO);
+}
+
+void main() {
+    ivec2 xy = ivec2(gl_GlobalInvocationID.xy);
+    if (xy.x >= FROXEL_DIM.x || xy.y >= FROXEL_DIM.y) return;
+
+    vec3 accum = vec3(0.0);
+    float prevZ = FROXEL_NEAR;
+
+    for (int z = 0; z < FROXEL_DIM.z; z++) {
+        float nextZ = froxelSliceToDepth(float(z + 1));
+        float sliceThickness = max(nextZ - prevZ, 0.02);
+        prevZ = nextZ;
+
+        vec3 sliceScatter = max(texelFetch(uScatterFroxel, ivec3(xy, z), 0).rgb, vec3(0.0));
+        accum += sliceScatter * sliceThickness;
+        // Soft HDR compression prevents stacked lava columns from washing out the screen
+        vec3 outAccum = accum / (vec3(1.0) + accum * 0.28);
+        imageStore(uIntegratedFroxel, ivec3(xy, z), vec4(clamp(outAccum, vec3(0.0), vec3(6.0)), 1.0));
+    }
+}

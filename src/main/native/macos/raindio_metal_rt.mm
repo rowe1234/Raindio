@@ -13,11 +13,13 @@
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#import <MetalFX/MetalFX.h>
 #include <jni.h>
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <cmath>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -61,7 +63,11 @@ struct AsyncTraceChannel {
     id<MTLBuffer> hitOutBuf[2] = { nil, nil };
     size_t hitOutBytes[2] = { 0, 0 };
     id<MTLCommandBuffer> inFlightCmd[2] = { nil, nil };
+    std::shared_ptr<const ActiveTlasSnapshot> inFlightTlas[2];
     uint32_t inFlightCount[2] = { 0, 0 };
+    uint32_t inFlightStart[2] = { 0, 0 };
+    uint32_t inFlightSpan[2] = { 0, 0 };
+    jint inFlightTag[2] = { -1, -1 };
     int writeSlot = 0;
 
     bool ensureSlotBuffers(id<MTLDevice> dev, int slot, size_t rBytes, size_t hBytes) {
@@ -82,9 +88,13 @@ struct AsyncTraceChannel {
                 [inFlightCmd[i] waitUntilCompleted];
                 inFlightCmd[i] = nil;
             }
+            inFlightTlas[i].reset();
             rayInBuf[i] = nil; rayInBytes[i] = 0;
             hitOutBuf[i] = nil; hitOutBytes[i] = 0;
             inFlightCount[i] = 0;
+            inFlightStart[i] = 0;
+            inFlightSpan[i] = 0;
+            inFlightTag[i] = -1;
         }
         writeSlot = 0;
     }
@@ -96,6 +106,11 @@ static const char* kMetalRtShaderSource = R"MSL(
 using namespace metal;
 using namespace metal::raytracing;
 
+struct TraceParams {
+    uint rayCount;
+    uint instanceCount;
+};
+
 struct RayIn {
     packed_float3 origin;
     float tMax;
@@ -104,38 +119,41 @@ struct RayIn {
 };
 
 struct HitOut {
-    float hitDist;      // > 0 on hit, -1 on miss
-    float packedFlags;  // bits 0..2 = normalId (0..5), bit 3 = isLeaf, bits 4..11 = emissive
-    float paletteId;    // 0..1023 live Minecraft block atlas palette ID
-    float hitValid;     // 0.0 = inactive, 1.0 = HW RT HIT, 2.0 = HW RT CONFIRMED MISS (skip software DDA!)
+    float hitX;         // World-space hit position X on hit
+    float hitY;         // World-space hit position Y on hit
+    float hitZ;         // World-space hit position Z on hit
+    float metaWord;     // Exact integer <= 2^20 in IEEE-754 float32:
+                        //   bits 0..17  = palId[0..9], normId[10..12], isLeaf[13], em4[14..17]
+                        //   bits 18..19 = hitValid (0=inactive, 1=hit, 2=miss)
 };
 
 kernel void raindio_hwrt_trace(
     uint gid [[thread_position_in_grid]],
-    constant uint &rayCount [[buffer(0)]],
+    constant TraceParams &params [[buffer(0)]],
     const device RayIn *rays [[buffer(1)]],
     device HitOut *hits [[buffer(2)]],
     instance_acceleration_structure tlas [[buffer(3)]],
     const device uint64_t *sectionMetaAddrs [[buffer(4)]]
 ) {
-    if (gid >= rayCount) return;
+    if (gid >= params.rayCount) return;
 
     RayIn r = rays[gid];
     if (r.active < 0.5f || r.tMax <= 0.05f) {
-        hits[gid] = { -1.0f, 0.0f, 0.0f, 0.0f };
+        hits[gid] = { 0.0f, 0.0f, 0.0f, 0.0f };
         return;
     }
 
     float3 d = float3(r.dir);
     float dLenSq = dot(d, d);
     if (dLenSq < 1e-8f) {
-        hits[gid] = { -1.0f, 0.0f, 0.0f, 2.0f };
+        hits[gid] = { 0.0f, 0.0f, 0.0f, float(2u << 18u) };
         return;
     }
 
+    float3 dNorm = d * rsqrt(dLenSq);
     ray mr;
     mr.origin = float3(r.origin);
-    mr.direction = d * rsqrt(dLenSq);
+    mr.direction = dNorm;
     mr.min_distance = 0.06f;
     mr.max_distance = r.tMax;
 
@@ -145,16 +163,19 @@ kernel void raindio_hwrt_trace(
 
     auto res = inter.intersect(mr, tlas, 0xFF);
     if (res.type == intersection_type::triangle) {
+        float3 hitPos = mr.origin + dNorm * res.distance;
         uint instId = res.instance_id;
         uint primId = res.primitive_id;
-        const device uint32_t *metaPtr = (const device uint32_t *)sectionMetaAddrs[instId];
-        uint32_t meta = metaPtr[primId];
-        uint32_t palId = meta & 0xFFFu;
-        uint32_t normAndFlags = (meta >> 12u) & 0xFFFu;
-        hits[gid] = { res.distance, float(normAndFlags), float(palId), 1.0f };
+        uint meta = 0u;
+        if (instId < params.instanceCount) {
+            const device uint32_t *metaPtr = (const device uint32_t *)sectionMetaAddrs[instId];
+            meta = metaPtr[primId] & 0x3FFFFu;
+        }
+        uint packed = (1u << 18u) | meta;
+        hits[gid] = { hitPos.x, hitPos.y, hitPos.z, float(packed) };
     } else {
-        // 2.0 = Hardware RT confirmed unobstructed open sky (bypass software voxel DDA completely!)
-        hits[gid] = { -1.0f, 0.0f, 0.0f, 2.0f };
+        // 2 = Hardware RT missed within 128m TLAS bounds
+        hits[gid] = { 0.0f, 0.0f, 0.0f, float(2u << 18u) };
     }
 }
 )MSL";
@@ -174,11 +195,12 @@ struct MetalRtState {
     std::vector<PendingBuild> pendingBuilds;
     bool tlasDirty = false;
     bool buildInFlight = false;
+    uint64_t tlasGeneration = 0;
 
-    // Double-buffered snapshot: trace reads activeTlas while async build constructs nextTlas
-    ActiveTlasSnapshot activeTlas;
+    // Shared snapshot: trace command buffers retain shared_ptr until GPU completion
+    std::shared_ptr<const ActiveTlasSnapshot> activeTlas;
 
-    // Channel 0 = 1:1 Reflections, Channel 1 = GI Bounces
+    // Channel 0 = Reflections, Channel 1 = GI Bounces
     AsyncTraceChannel channels[2];
 
     void resetAll() {
@@ -186,7 +208,8 @@ struct MetalRtState {
         channels[1].reset();
         pendingBuilds.clear();
         sections.clear();
-        activeTlas = ActiveTlasSnapshot{};
+        activeTlas.reset();
+        tlasGeneration++;
         tlasDirty = false;
         buildInFlight = false;
         tracePipeline = nil;
@@ -373,7 +396,8 @@ Java_com_raindio_vulkan_RaindioMetalRtBridge_nativeClearSections(JNIEnv* /*env*/
         std::lock_guard<std::mutex> lock(gState.mtx);
         gState.pendingBuilds.clear();
         gState.sections.clear();
-        gState.activeTlas = ActiveTlasSnapshot{};
+        gState.activeTlas.reset();
+        gState.tlasGeneration++;
         gState.tlasDirty = false;
     }
 }
@@ -385,13 +409,15 @@ Java_com_raindio_vulkan_RaindioMetalRtBridge_nativeCommitBatchAndRebuildTlasAsyn
         std::lock_guard<std::mutex> lock(gState.mtx);
         if (!gState.hwRtSupported || gState.device == nil || gState.buildQueue == nil) return 0;
 
+        jint activeCount = gState.activeTlas ? static_cast<jint>(gState.activeTlas->instanceCount) : 0;
+
         // If an async BLAS+TLAS build is already running on GPU, keep using activeTlas with zero stall
         if (gState.buildInFlight) {
-            return static_cast<jint>(gState.activeTlas.instanceCount);
+            return activeCount;
         }
 
         if (!gState.tlasDirty && gState.pendingBuilds.empty()) {
-            return static_cast<jint>(gState.activeTlas.instanceCount);
+            return activeCount;
         }
 
         std::vector<PendingBuild> batch = std::move(gState.pendingBuilds);
@@ -410,7 +436,8 @@ Java_com_raindio_vulkan_RaindioMetalRtBridge_nativeCommitBatchAndRebuildTlasAsyn
         }
 
         if (gState.sections.empty()) {
-            gState.activeTlas = ActiveTlasSnapshot{};
+            gState.activeTlas.reset();
+            gState.tlasGeneration++;
             gState.tlasDirty = false;
             return 0;
         }
@@ -450,7 +477,7 @@ Java_com_raindio_vulkan_RaindioMetalRtBridge_nativeCommitBatchAndRebuildTlasAsyn
                                                            length:metaAddrs.size() * sizeof(uint64_t)
                                                           options:MTLResourceStorageModeShared];
         if (instBuf == nil || addrBuf == nil) {
-            return static_cast<jint>(gState.activeTlas.instanceCount);
+            return activeCount;
         }
 
         MTLInstanceAccelerationStructureDescriptor* tlasDesc =
@@ -464,7 +491,7 @@ Java_com_raindio_vulkan_RaindioMetalRtBridge_nativeCommitBatchAndRebuildTlasAsyn
         id<MTLBuffer> tlasScratch = [gState.device newBufferWithLength:std::max<size_t>(tlasSizes.buildScratchBufferSize, 256)
                                                                options:MTLResourceStorageModePrivate];
         if (newTlas == nil || tlasScratch == nil) {
-            return static_cast<jint>(gState.activeTlas.instanceCount);
+            return activeCount;
         }
 
         // Dedicated async buildQueue: BLAS+TLAS builds NEVER block ray tracing on traceQueue!
@@ -485,124 +512,234 @@ Java_com_raindio_vulkan_RaindioMetalRtBridge_nativeCommitBatchAndRebuildTlasAsyn
         nextSnap->residentResources = std::move(resources);
         nextSnap->instanceCount = count;
 
+        const uint64_t buildGen = gState.tlasGeneration;
         gState.buildInFlight = true;
         gState.tlasDirty = false;
 
         [cmd addCompletedHandler:^(id<MTLCommandBuffer> /*completed*/) {
             std::lock_guard<std::mutex> cbLock(gState.mtx);
-            if (gState.initialized && gState.hwRtSupported) {
-                gState.activeTlas = std::move(*nextSnap);
+            if (gState.initialized && gState.hwRtSupported && gState.tlasGeneration == buildGen) {
+                gState.activeTlas = nextSnap;
             }
             gState.buildInFlight = false;
             keepBatch->clear();
         }];
         [cmd commit];
 
-        return static_cast<jint>(gState.activeTlas.instanceCount);
+        return activeCount;
     }
 }
 
-// 1-Frame Non-Blocking Double-Buffered Async Hardware RT Trace!
-//   - channel 0 = 1:1 Full-Resolution Reflections
-//   - channel 1 = Half-Resolution GI Bounces
-//   - Copies previous frame's already-completed hit buffer into hitOutDirectBuf, then asynchronously
-//     kicks off the current frame's ray trace on Apple M3/M4/M5+ Hardware RT Cores with ZERO wait!
-JNIEXPORT jboolean JNICALL
+namespace {
+
+jint harvestSlotLocked(AsyncTraceChannel& ch, int s, uint32_t count, void* hitPtr, size_t hitBytes, bool waitIfPending) {
+    if (ch.inFlightCmd[s] == nil) return -1;
+    if (ch.inFlightCmd[s].status != MTLCommandBufferStatusCompleted) {
+        if (!waitIfPending) return -1;
+        [ch.inFlightCmd[s] waitUntilCompleted];
+    }
+
+    ch.inFlightCmd[s] = nil;
+    ch.inFlightTlas[s].reset();
+    uint32_t pStart = ch.inFlightStart[s];
+    uint32_t pSpan  = ch.inFlightSpan[s];
+    jint pTag       = ch.inFlightTag[s];
+    ch.inFlightStart[s] = 0;
+    ch.inFlightSpan[s]  = 0;
+    ch.inFlightTag[s]   = -1;
+
+    if (hitPtr != nullptr && ch.inFlightCount[s] == count && pSpan > 0 && pStart + pSpan <= count && ch.hitOutBuf[s] != nil) {
+        if (pStart > 0 || pSpan < count) {
+            std::memset(hitPtr, 0, hitBytes);
+        }
+        uint8_t* dstBytes = static_cast<uint8_t*>(hitPtr) + static_cast<size_t>(pStart) * 16;
+        std::memcpy(dstBytes, [ch.hitOutBuf[s] contents], static_cast<size_t>(pSpan) * 16);
+        return pTag;
+    }
+    return -1;
+}
+
+// Returns: 0 = kicked async trace, -2 = all rays inactive (dry scene), -1 = busy/failed
+jint submitSpanToSlotLocked(AsyncTraceChannel& ch, int curSlot, const void* rayPtr, uint32_t count, jint rayTag) {
+    if (ch.inFlightCmd[curSlot] != nil) {
+        if (ch.inFlightCmd[curSlot].status != MTLCommandBufferStatusCompleted) {
+            return -1;
+        }
+        ch.inFlightCmd[curSlot] = nil;
+        ch.inFlightTlas[curSlot].reset();
+    }
+
+    const size_t rayBytes = static_cast<size_t>(count) * 8 * sizeof(float);
+    const size_t hitBytes = static_cast<size_t>(count) * 4 * sizeof(float);
+    if (!ch.ensureSlotBuffers(gState.device, curSlot, rayBytes, hitBytes)) {
+        return -1;
+    }
+
+    const float* rayFloats = static_cast<const float*>(rayPtr);
+    uint32_t firstActive = count;
+    for (uint32_t i = 0; i < count; i++) {
+        if (rayFloats[i * 8u + 7u] > 0.5f) {
+            firstActive = i;
+            break;
+        }
+    }
+    if (firstActive >= count) {
+        return -2;
+    }
+
+    uint32_t lastActive = firstActive;
+    for (uint32_t i = count; i > firstActive + 1u; i--) {
+        if (rayFloats[(i - 1u) * 8u + 7u] > 0.5f) {
+            lastActive = i - 1u;
+            break;
+        }
+    }
+    uint32_t span = lastActive - firstActive + 1u;
+
+    const uint8_t* srcSpanBytes = static_cast<const uint8_t*>(rayPtr) + static_cast<size_t>(firstActive) * 32;
+    std::memcpy([ch.rayInBuf[curSlot] contents], srcSpanBytes, static_cast<size_t>(span) * 32);
+
+    std::shared_ptr<const ActiveTlasSnapshot> snap = gState.activeTlas;
+    struct { uint32_t rayCount; uint32_t instanceCount; } traceParams = { span, snap->instanceCount };
+
+    id<MTLCommandBuffer> cmd = [gState.traceQueue commandBuffer];
+    id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+    [enc setComputePipelineState:gState.tracePipeline];
+    [enc setBytes:&traceParams length:sizeof(traceParams) atIndex:0];
+    [enc setBuffer:ch.rayInBuf[curSlot] offset:0 atIndex:1];
+    [enc setBuffer:ch.hitOutBuf[curSlot] offset:0 atIndex:2];
+    [enc setAccelerationStructure:snap->tlas atBufferIndex:3];
+    [enc setBuffer:snap->sectionMetaAddrBuf offset:0 atIndex:4];
+
+    if (!snap->residentResources.empty()) {
+        [enc useResources:snap->residentResources.data()
+                    count:snap->residentResources.size()
+                    usage:MTLResourceUsageRead];
+    }
+
+    NSUInteger tgWidth = std::min<NSUInteger>(256, gState.tracePipeline.maxTotalThreadsPerThreadgroup);
+    [enc dispatchThreads:MTLSizeMake(span, 1, 1)
+         threadsPerThreadgroup:MTLSizeMake(tgWidth, 1, 1)];
+    [enc endEncoding];
+    [cmd commit];
+
+    ch.inFlightCmd[curSlot] = cmd;
+    ch.inFlightTlas[curSlot] = std::move(snap);
+    ch.inFlightCount[curSlot] = count;
+    ch.inFlightStart[curSlot] = firstActive;
+    ch.inFlightSpan[curSlot] = span;
+    ch.inFlightTag[curSlot] = rayTag;
+    ch.writeSlot = 1 - curSlot;
+    return 0;
+}
+
+} // namespace
+
+// Phase 1 (Start of Frame): Kick Metal Hardware RT asynchronously so it runs in parallel with Minecraft CPU/G-Buffer!
+// Returns: 0 = kicked async trace, -2 = dry scene (all rays inactive), -1 = skipped/unavailable
+JNIEXPORT jint JNICALL
+Java_com_raindio_vulkan_RaindioMetalRtBridge_nativeKickTraceAsync(
+    JNIEnv* env, jclass /*cls*/,
+    jint channelIdx,
+    jint rayCount,
+    jobject rayInDirectBuf,
+    jint rayTag
+) {
+    @autoreleasepool {
+        std::lock_guard<std::mutex> lock(gState.mtx);
+        if (!gState.hwRtSupported || !gState.activeTlas || gState.activeTlas->tlas == nil
+                || gState.tracePipeline == nil || channelIdx < 0 || channelIdx > 1 || rayCount <= 0
+                || rayInDirectBuf == nullptr) {
+            return -1;
+        }
+        void* rayPtr = env->GetDirectBufferAddress(rayInDirectBuf);
+        if (rayPtr == nullptr) return -1;
+
+        AsyncTraceChannel& ch = gState.channels[channelIdx];
+        const uint32_t count = static_cast<uint32_t>(rayCount);
+        return submitSpanToSlotLocked(ch, ch.writeSlot, rayPtr, count, rayTag);
+    }
+}
+
+// Phase 2 (Same-Frame Reflection Pass): Harvest completed (or nearly finished) Metal Hardware RT hits!
+// Returns: >= 0 harvested rayTag, -1 pending/none, -2 idle (clear hit image)
+JNIEXPORT jint JNICALL
+Java_com_raindio_vulkan_RaindioMetalRtBridge_nativeHarvestTraceAsync(
+    JNIEnv* env, jclass /*cls*/,
+    jint channelIdx,
+    jint rayCount,
+    jobject hitOutDirectBuf,
+    jboolean waitIfPending
+) {
+    @autoreleasepool {
+        std::lock_guard<std::mutex> lock(gState.mtx);
+        if (!gState.hwRtSupported || channelIdx < 0 || channelIdx > 1 || rayCount <= 0 || hitOutDirectBuf == nullptr) {
+            return -1;
+        }
+        void* hitPtr = env->GetDirectBufferAddress(hitOutDirectBuf);
+        if (hitPtr == nullptr) return -1;
+
+        AsyncTraceChannel& ch = gState.channels[channelIdx];
+        const uint32_t count = static_cast<uint32_t>(rayCount);
+        const size_t hitBytes = static_cast<size_t>(count) * 4 * sizeof(float);
+
+        // Most recently submitted slot is (1 - writeSlot); try that first!
+        const int latestSlot = 1 - ch.writeSlot;
+        const int olderSlot  = ch.writeSlot;
+
+        jint tag = harvestSlotLocked(ch, latestSlot, count, hitPtr, hitBytes, waitIfPending == JNI_TRUE);
+        if (tag >= 0) {
+            // Drain any stale completed slot
+            if (ch.inFlightCmd[olderSlot] != nil && ch.inFlightCmd[olderSlot].status == MTLCommandBufferStatusCompleted) {
+                harvestSlotLocked(ch, olderSlot, count, nullptr, 0, false);
+            }
+            return tag;
+        }
+
+        tag = harvestSlotLocked(ch, olderSlot, count, hitPtr, hitBytes, waitIfPending == JNI_TRUE);
+        if (tag >= 0) return tag;
+
+        return (ch.inFlightCmd[0] == nil && ch.inFlightCmd[1] == nil) ? -2 : -1;
+    }
+}
+
+// Single-call Non-Blocking Double-Buffered Async Hardware RT Trace
+JNIEXPORT jint JNICALL
 Java_com_raindio_vulkan_RaindioMetalRtBridge_nativeTraceAsync(
     JNIEnv* env, jclass /*cls*/,
     jint channelIdx,
     jint rayCount,
     jobject rayInDirectBuf,
-    jobject hitOutDirectBuf
+    jobject hitOutDirectBuf,
+    jint rayTag
 ) {
     @autoreleasepool {
         std::lock_guard<std::mutex> lock(gState.mtx);
-        if (!gState.hwRtSupported || gState.activeTlas.tlas == nil || gState.tracePipeline == nil
-                || channelIdx < 0 || channelIdx > 1 || rayCount <= 0
+        if (!gState.hwRtSupported || !gState.activeTlas || gState.activeTlas->tlas == nil
+                || gState.tracePipeline == nil || channelIdx < 0 || channelIdx > 1 || rayCount <= 0
                 || rayInDirectBuf == nullptr || hitOutDirectBuf == nullptr) {
-            return JNI_FALSE;
+            return -1;
         }
 
         void* rayPtr = env->GetDirectBufferAddress(rayInDirectBuf);
         void* hitPtr = env->GetDirectBufferAddress(hitOutDirectBuf);
-        if (rayPtr == nullptr || hitPtr == nullptr) return JNI_FALSE;
+        if (rayPtr == nullptr || hitPtr == nullptr) return -1;
 
         AsyncTraceChannel& ch = gState.channels[channelIdx];
         const int curSlot = ch.writeSlot;
         const int prevSlot = 1 - curSlot;
-        ch.writeSlot = prevSlot;
-
         const uint32_t count = static_cast<uint32_t>(rayCount);
-        const size_t rayBytes = static_cast<size_t>(count) * 8 * sizeof(float);
         const size_t hitBytes = static_cast<size_t>(count) * 4 * sizeof(float);
 
-        // 1. Strictly NON-BLOCKING harvest of previous frame's async trace (0.0ms main-thread stall!)
-        bool hasPrevResult = false;
-        if (ch.inFlightCmd[prevSlot] != nil) {
-            if (ch.inFlightCmd[prevSlot].status == MTLCommandBufferStatusCompleted) {
-                ch.inFlightCmd[prevSlot] = nil;
-                if (ch.inFlightCount[prevSlot] == count && ch.hitOutBuf[prevSlot] != nil) {
-                    std::memcpy(hitPtr, [ch.hitOutBuf[prevSlot] contents], hitBytes);
-                    hasPrevResult = true;
-                }
-            }
+        jint harvestedTag = harvestSlotLocked(ch, prevSlot, count, hitPtr, hitBytes, false);
+        if (harvestedTag < 0) {
+            harvestedTag = harvestSlotLocked(ch, curSlot, count, hitPtr, hitBytes, false);
         }
 
-        // 2. If curSlot is still busy on GPU, never block — keep previous hit texture and return immediately
-        if (ch.inFlightCmd[curSlot] != nil) {
-            if (ch.inFlightCmd[curSlot].status != MTLCommandBufferStatusCompleted) {
-                return hasPrevResult ? JNI_TRUE : JNI_FALSE;
-            }
-            ch.inFlightCmd[curSlot] = nil;
-        }
-
-        if (!ch.ensureSlotBuffers(gState.device, curSlot, rayBytes, hitBytes)) {
-            return hasPrevResult ? JNI_TRUE : JNI_FALSE;
-        }
-
-        // 3. Fast active-ray pre-check (~5us): if no reflective water/glass pixels exist on screen,
-        //    skip the entire UMA memcpy + Metal dispatch completely (0.00ms cost on dry land/caves!)
-        const float* rayFloats = static_cast<const float*>(rayPtr);
-        bool anyActiveRay = false;
-        const uint32_t stride = (count > 2048u) ? 32u : 1u;
-        for (uint32_t i = 0; i < count; i += stride) {
-            if (rayFloats[i * 8u + 7u] > 0.5f) {
-                anyActiveRay = true;
-                break;
-            }
-        }
-        if (!anyActiveRay) {
-            return hasPrevResult ? JNI_TRUE : JNI_FALSE;
-        }
-
-        // Copy current rays and dispatch ASYNCHRONOUSLY on dedicated traceQueue (zero buildQueue contention!)
-        std::memcpy([ch.rayInBuf[curSlot] contents], rayPtr, rayBytes);
-
-        id<MTLCommandBuffer> cmd = [gState.traceQueue commandBuffer];
-        id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
-        [enc setComputePipelineState:gState.tracePipeline];
-        [enc setBytes:&count length:sizeof(uint32_t) atIndex:0];
-        [enc setBuffer:ch.rayInBuf[curSlot] offset:0 atIndex:1];
-        [enc setBuffer:ch.hitOutBuf[curSlot] offset:0 atIndex:2];
-        [enc setAccelerationStructure:gState.activeTlas.tlas atBufferIndex:3];
-        [enc setBuffer:gState.activeTlas.sectionMetaAddrBuf offset:0 atIndex:4];
-
-        if (!gState.activeTlas.residentResources.empty()) {
-            [enc useResources:gState.activeTlas.residentResources.data()
-                        count:gState.activeTlas.residentResources.size()
-                        usage:MTLResourceUsageRead];
-        }
-
-        NSUInteger tgWidth = std::min<NSUInteger>(256, gState.tracePipeline.maxTotalThreadsPerThreadgroup);
-        [enc dispatchThreads:MTLSizeMake(count, 1, 1)
-             threadsPerThreadgroup:MTLSizeMake(tgWidth, 1, 1)];
-        [enc endEncoding];
-        [cmd commit]; // NON-BLOCKING! Runs in parallel with Vulkan on M3/M4/M5 Hardware RT silicon!
-
-        ch.inFlightCmd[curSlot] = cmd;
-        ch.inFlightCount[curSlot] = count;
-
-        return hasPrevResult ? JNI_TRUE : JNI_FALSE;
+        jint submitStatus = submitSpanToSlotLocked(ch, ch.writeSlot, rayPtr, count, rayTag);
+        if (harvestedTag >= 0) return harvestedTag;
+        if (submitStatus == -2 && ch.inFlightCmd[0] == nil && ch.inFlightCmd[1] == nil) return -2;
+        return -1;
     }
 }
 
@@ -611,6 +748,167 @@ Java_com_raindio_vulkan_RaindioMetalRtBridge_nativeShutdown(JNIEnv* /*env*/, jcl
     @autoreleasepool {
         std::lock_guard<std::mutex> lock(gState.mtx);
         gState.resetAll();
+    }
+}
+
+// ============================================================================
+// Zero-Copy Apple MetalFX Temporal Upscaler (MTLFXTemporalScaler) Bridge
+//   - Receives non-owning MTLDevice / MTLCommandQueue / MTLTexture handles
+//     exported directly from MoltenVK via VK_EXT_metal_objects
+//   - Encodes MTLFXTemporalScaler directly onto MoltenVK's shared FIFO
+//     MTLCommandQueue -> ZERO CPU copies & ZERO CPU stalls!
+// ============================================================================
+namespace {
+
+struct MetalFxState {
+    std::mutex mtx;
+    id<MTLDevice> device = nil;
+    id<MTLCommandQueue> queue = nil;
+    id<MTLFXTemporalScaler> scaler = nil;
+    uint32_t inW = 0;
+    uint32_t inH = 0;
+    uint32_t outW = 0;
+    uint32_t outH = 0;
+    bool initialized = false;
+
+    void reset() {
+        scaler = nil;
+        device = nil;
+        queue = nil;
+        inW = inH = outW = outH = 0;
+        initialized = false;
+    }
+};
+
+static MetalFxState gMetalFx;
+
+} // namespace
+
+JNIEXPORT jboolean JNICALL
+Java_com_raindio_vulkan_RaindioMetalFxBridge_nativeInit(
+    JNIEnv* /*env*/,
+    jclass /*cls*/,
+    jlong mtlDevicePtr,
+    jlong mtlQueuePtr
+) {
+    @autoreleasepool {
+        std::lock_guard<std::mutex> lock(gMetalFx.mtx);
+        gMetalFx.reset();
+        if (mtlDevicePtr == 0 || mtlQueuePtr == 0) {
+            return JNI_FALSE;
+        }
+        if (@available(macOS 13.0, *)) {
+            id<MTLDevice> dev = (__bridge id<MTLDevice>)reinterpret_cast<void*>(mtlDevicePtr);
+            id<MTLCommandQueue> q = (__bridge id<MTLCommandQueue>)reinterpret_cast<void*>(mtlQueuePtr);
+            if (dev == nil || q == nil) {
+                return JNI_FALSE;
+            }
+            if (![MTLFXTemporalScalerDescriptor supportsDevice:dev]) {
+                return JNI_FALSE;
+            }
+            gMetalFx.device = dev;
+            gMetalFx.queue = q;
+            gMetalFx.initialized = true;
+            return JNI_TRUE;
+        }
+        return JNI_FALSE;
+    }
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_raindio_vulkan_RaindioMetalFxBridge_nativeEncode(
+    JNIEnv* /*env*/,
+    jclass /*cls*/,
+    jlong colorTexPtr,
+    jlong depthTexPtr,
+    jlong motionTexPtr,
+    jlong outTexPtr,
+    jint inW,
+    jint inH,
+    jint outW,
+    jint outH,
+    jfloat jitterX,
+    jfloat jitterY,
+    jboolean resetHistory
+) {
+    @autoreleasepool {
+        std::lock_guard<std::mutex> lock(gMetalFx.mtx);
+        if (!gMetalFx.initialized || gMetalFx.device == nil || gMetalFx.queue == nil) {
+            return JNI_FALSE;
+        }
+        if (colorTexPtr == 0 || depthTexPtr == 0 || motionTexPtr == 0 || outTexPtr == 0
+                || inW <= 0 || inH <= 0 || outW <= 0 || outH <= 0) {
+            return JNI_FALSE;
+        }
+        if (@available(macOS 13.0, *)) {
+            id<MTLTexture> colorTex  = (__bridge id<MTLTexture>)reinterpret_cast<void*>(colorTexPtr);
+            id<MTLTexture> depthTex  = (__bridge id<MTLTexture>)reinterpret_cast<void*>(depthTexPtr);
+            id<MTLTexture> motionTex = (__bridge id<MTLTexture>)reinterpret_cast<void*>(motionTexPtr);
+            id<MTLTexture> outTex    = (__bridge id<MTLTexture>)reinterpret_cast<void*>(outTexPtr);
+            if (colorTex == nil || depthTex == nil || motionTex == nil || outTex == nil) {
+                return JNI_FALSE;
+            }
+
+            if (gMetalFx.scaler == nil
+                    || gMetalFx.inW != static_cast<uint32_t>(inW)
+                    || gMetalFx.inH != static_cast<uint32_t>(inH)
+                    || gMetalFx.outW != static_cast<uint32_t>(outW)
+                    || gMetalFx.outH != static_cast<uint32_t>(outH)) {
+                MTLFXTemporalScalerDescriptor* desc = [[MTLFXTemporalScalerDescriptor alloc] init];
+                desc.colorTextureFormat  = colorTex.pixelFormat;
+                desc.depthTextureFormat  = depthTex.pixelFormat;
+                desc.motionTextureFormat = motionTex.pixelFormat;
+                desc.outputTextureFormat = outTex.pixelFormat;
+                desc.inputWidth  = static_cast<NSUInteger>(inW);
+                desc.inputHeight = static_cast<NSUInteger>(inH);
+                desc.outputWidth  = static_cast<NSUInteger>(outW);
+                desc.outputHeight = static_cast<NSUInteger>(outH);
+                desc.autoExposureEnabled = YES;
+                desc.requiresSynchronousInitialization = NO;
+
+                id<MTLFXTemporalScaler> newScaler = [desc newTemporalScalerWithDevice:gMetalFx.device];
+                if (newScaler == nil) {
+                    return JNI_FALSE;
+                }
+                gMetalFx.scaler = newScaler;
+                gMetalFx.inW  = static_cast<uint32_t>(inW);
+                gMetalFx.inH  = static_cast<uint32_t>(inH);
+                gMetalFx.outW = static_cast<uint32_t>(outW);
+                gMetalFx.outH = static_cast<uint32_t>(outH);
+                resetHistory = JNI_TRUE;
+            }
+
+            id<MTLFXTemporalScaler> scaler = gMetalFx.scaler;
+            scaler.colorTexture  = colorTex;
+            scaler.depthTexture  = depthTex;
+            scaler.motionTexture = motionTex;
+            scaler.outputTexture = outTex;
+            scaler.inputContentWidth  = static_cast<NSUInteger>(inW);
+            scaler.inputContentHeight = static_cast<NSUInteger>(inH);
+            scaler.jitterOffsetX = jitterX;
+            scaler.jitterOffsetY = jitterY;
+            scaler.motionVectorScaleX = 1.0f;
+            scaler.motionVectorScaleY = 1.0f;
+            scaler.depthReversed = YES;
+            scaler.reset = (resetHistory == JNI_TRUE) ? YES : NO;
+
+            id<MTLCommandBuffer> cmdBuf = [gMetalFx.queue commandBuffer];
+            if (cmdBuf == nil) {
+                return JNI_FALSE;
+            }
+            [scaler encodeToCommandBuffer:cmdBuf];
+            [cmdBuf commit];
+            return JNI_TRUE;
+        }
+        return JNI_FALSE;
+    }
+}
+
+JNIEXPORT void JNICALL
+Java_com_raindio_vulkan_RaindioMetalFxBridge_nativeShutdown(JNIEnv* /*env*/, jclass /*cls*/) {
+    @autoreleasepool {
+        std::lock_guard<std::mutex> lock(gMetalFx.mtx);
+        gMetalFx.reset();
     }
 }
 

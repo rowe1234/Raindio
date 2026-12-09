@@ -35,8 +35,8 @@ const mat3 AGX_OUTSET = mat3(
     -0.0990297440797205, -0.0989611768448433,  1.15107367264116
 );
 
-// True Troy Sobotka / Blender AgX Filmic Tone Mapping (Log2 + 6th-order sigmoid)
-// Preserves vivid foliage/sky hues while rolling off bright sunlight/torches smoothly without clipping.
+// True Troy Sobotka / Blender AgX Filmic Tone Mapping + Punchy Look
+// Preserves vivid foliage/sky hues while rolling off intense sunlight/lava/torches cleanly toward white.
 vec3 agxDefaultContrastApprox(vec3 x) {
     vec3 x2 = x * x;
     vec3 x4 = x2 * x2;
@@ -49,6 +49,15 @@ vec3 agxDefaultContrastApprox(vec3 x) {
            - 0.00232;
 }
 
+vec3 agxPunchyLook(vec3 val) {
+    const vec3 lw = vec3(0.2126, 0.7152, 0.0722);
+    float luma = dot(val, lw);
+    // Gentle Punchy AgX contrast (power 1.18 + saturation 1.18) keeps shadows deep & colors vibrant without clipping
+    vec3 power = vec3(1.18);
+    val = pow(max(val, vec3(0.0)), power);
+    return max(vec3(luma) + 1.18 * (val - vec3(luma)), vec3(0.0));
+}
+
 vec3 AgXFilmic(vec3 x) {
     const float minEv = -12.47393;
     const float maxEv =   4.026069;
@@ -57,6 +66,7 @@ vec3 AgXFilmic(vec3 x) {
     v = (v - minEv) / (maxEv - minEv);
     v = agxDefaultContrastApprox(v);
     v = AGX_OUTSET * v;
+    v = agxPunchyLook(clamp(v, 0.0, 1.0));
     return clamp(v, 0.0, 1.0);
 }
 
@@ -117,33 +127,17 @@ void main() {
     float exposure = 1.85 * EXPOSURE * mix(1.0, 0.58, saturate(rainStrength));
 #endif
 
-    // Smooth 4-tap tent upsample of quarter-resolution bloomTight (colortex3) + bloomWide (colortex4)
-    // Eliminates bilinear diamond/blocky halos when upscaling 1/4-res bloom buffers
-    vec2 bloomTexel = vec2(1.0) / vec2(max(textureSize(colortex3, 0), ivec2(1)));
-    vec2 bOff = bloomTexel * 0.65;
-    vec3 tightBloom = (
-        texture(colortex3, uv + vec2(-bOff.x, -bOff.y)).rgb +
-        texture(colortex3, uv + vec2( bOff.x, -bOff.y)).rgb +
-        texture(colortex3, uv + vec2(-bOff.x,  bOff.y)).rgb +
-        texture(colortex3, uv + vec2( bOff.x,  bOff.y)).rgb
-    ) * 0.25;
-    vec3 wideBloom = (
-        texture(colortex4, uv + vec2(-bOff.x, -bOff.y)).rgb +
-        texture(colortex4, uv + vec2( bOff.x, -bOff.y)).rgb +
-        texture(colortex4, uv + vec2(-bOff.x,  bOff.y)).rgb +
-        texture(colortex4, uv + vec2( bOff.x,  bOff.y)).rgb
-    ) * 0.25;
-    vec3 bloom = tightBloom + wideBloom;
-    hdr += bloom * BLOOM_STRENGTH;
+    // Dual-Kawase Pyramid Bloom (colortex3 = silky-smooth 1/2-res final upsample mip0, 1 hardware bilinear tap!)
+    vec3 bloom = max(texture(colortex3, uv).rgb, vec3(0.0));
+    hdr += bloom * (BLOOM_STRENGTH * 4.5);
 
-    // AgX filmic tone mapping + clean anime contrast
+    // True Blender AgX + Punchy Look Filmic Tone Mapping
     vec3 result = AgXFilmic(max(hdr, vec3(0.0)) * exposure);
-    result = pow(max(result, vec3(0.0)), vec3(1.05));
 
-    // Crisp Shinkai anime split-toning: clean cerulean-blue shadows & luminous warm-clear highlights
+    // Subtle filmic split-toning: crisp cool shadows & luminous neutral-warm highlights
     float luma = luminance(result);
-    vec3 shadowTint = vec3(0.90, 0.96, 1.07);
-    vec3 highlightTint = vec3(1.02, 1.00, 0.97);
+    vec3 shadowTint = vec3(0.95, 0.98, 1.04);
+    vec3 highlightTint = vec3(1.01, 1.00, 0.98);
     result *= mix(shadowTint, highlightTint, smoothstep(0.14, 0.74, luma));
 
     // Ultra-subtle vignette for a clean anime frame

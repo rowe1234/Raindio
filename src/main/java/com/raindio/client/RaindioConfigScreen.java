@@ -142,7 +142,8 @@ public final class RaindioConfigScreen extends Screen {
         addRenderableWidget(Button.builder(
                 Component.literal("Upscaling: " + upscaleLabel(draft)),
                 btn -> {
-                    draft.upscaleMode = (draft.upscaleMode + 1) % 3;
+                    int modeCount = com.raindio.vulkan.RaindioMetalFxBridge.isMacAppleSilicon() ? 4 : 3;
+                    draft.upscaleMode = (draft.upscaleMode + 1) % modeCount;
                     btn.setMessage(Component.literal("Upscaling: " + upscaleLabel(draft)));
                 }
         ).bounds(rightX, y, colW, 20).build());
@@ -241,6 +242,24 @@ public final class RaindioConfigScreen extends Screen {
                     btn.setMessage(Component.literal("Top-K Lights: " + (draft.pointLightTopK ? "ON" : "OFF")));
                 }
         ).bounds(rightX, y, colW, 20).build());
+
+        // Row 4: Experimental Metal Hardware RT | Procedural Material Bump Normals
+        y += rowStep;
+        addRenderableWidget(Button.builder(
+                Component.literal("Metal HW RT: " + (draft.metalHardwareRt ? "ON (Exp)" : "OFF")),
+                btn -> {
+                    draft.metalHardwareRt = !draft.metalHardwareRt;
+                    btn.setMessage(Component.literal("Metal HW RT: " + (draft.metalHardwareRt ? "ON (Exp)" : "OFF")));
+                }
+        ).bounds(leftX, y, colW, 20).build());
+
+        addRenderableWidget(Button.builder(
+                Component.literal("Bump Normals: " + (draft.microNormalBump ? "ON" : "OFF")),
+                btn -> {
+                    draft.microNormalBump = !draft.microNormalBump;
+                    btn.setMessage(Component.literal("Bump Normals: " + (draft.microNormalBump ? "ON" : "OFF")));
+                }
+        ).bounds(rightX, y, colW, 20).build());
     }
 
 
@@ -275,6 +294,16 @@ public final class RaindioConfigScreen extends Screen {
                 v -> String.format(Locale.ROOT, "Cloud Density: %.2f", v),
                 v -> draft.volumetricCloudDensity = v
         ));
+
+        // Row 3: Volumetric Light (Sunbeams) ON/OFF
+        y += rowStep;
+        addRenderableWidget(Button.builder(
+                Component.literal("Vol Light: " + (draft.volumetricLightEnabled ? "ON" : "OFF")),
+                btn -> {
+                    draft.volumetricLightEnabled = !draft.volumetricLightEnabled;
+                    btn.setMessage(Component.literal("Vol Light: " + (draft.volumetricLightEnabled ? "ON" : "OFF")));
+                }
+        ).bounds(leftX, y, colW, 20).build());
     }
 
     private void buildColorTab(int leftX, int rightX, int y, int colW, int rowStep) {
@@ -335,6 +364,7 @@ public final class RaindioConfigScreen extends Screen {
 
     private static String upscaleLabel(RaindioConfig c) {
         return switch (c.effectiveUpscaleMode()) {
+            case RaindioConfig.UPSCALE_METALFX -> "MetalFX";
             case RaindioConfig.UPSCALE_TAAU -> "TAAU";
             case RaindioConfig.UPSCALE_FSR1 -> (c.upscaleMode == RaindioConfig.UPSCALE_TAAU ? "FSR 1.0 (Auto)" : "FSR 1.0");
             default -> "OFF";

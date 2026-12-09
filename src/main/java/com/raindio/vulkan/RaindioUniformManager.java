@@ -66,6 +66,9 @@ public final class RaindioUniformManager implements AutoCloseable {
     private boolean hasPreviousFrame = false;
     private float prevJitterX = 0.0f;
     private float prevJitterY = 0.0f;
+    private float currentJitterPxX = 0.0f;
+    private float currentJitterPxY = 0.0f;
+    private boolean lastCameraTeleported = false;
 
     public void ensureInitialized() {
         if (frameBuffer != null && !frameBuffer.isClosed()) {
@@ -167,15 +170,25 @@ public final class RaindioUniformManager implements AutoCloseable {
         int curFrame = frameCounter++;
         float curJitterX = 0.0f;
         float curJitterY = 0.0f;
+        float curJitterPxX = 0.0f;
+        float curJitterPxY = 0.0f;
         if (taaEnabled && viewportWidth > 0 && viewportHeight > 0) {
             float safeScale = Math.max(0.50f, Math.min(1.00f, renderScale));
             int jitterPeriod = (taauActive && safeScale < 0.999f)
                     ? Math.max(8, Math.min(32, (int) Math.ceil(8.0 / (safeScale * safeScale))))
                     : 8;
             int hIdx = (curFrame % jitterPeriod) + 1;
-            curJitterX = (halton(hIdx, 2) - 0.5f) * 2.0f / (float) viewportWidth;
-            curJitterY = (halton(hIdx, 3) - 0.5f) * 2.0f / (float) viewportHeight;
+            curJitterPxX = halton(hIdx, 2) - 0.5f;
+            curJitterPxY = halton(hIdx, 3) - 0.5f;
+            curJitterX = curJitterPxX * 2.0f / (float) viewportWidth;
+            curJitterY = curJitterPxY * 2.0f / (float) viewportHeight;
         }
+        this.currentJitterPxX = curJitterPxX;
+        this.currentJitterPxY = curJitterPxY;
+        float dxCam = cameraPos.x - prevCameraPos.x;
+        float dyCam = cameraPos.y - prevCameraPos.y;
+        float dzCam = cameraPos.z - prevCameraPos.z;
+        this.lastCameraTeleported = (dxCam * dxCam + dyCam * dyCam + dzCam * dzCam) > 100.0f;
 
         // 3. Pack strict std140 FrameUniforms (608 bytes)
         frameStaging.clear();
@@ -288,8 +301,15 @@ public final class RaindioUniformManager implements AutoCloseable {
         buf.putFloat(offset + 12, w);
     }
 
+    public float currentJitterPixelsX() { return currentJitterPxX; }
+    public float currentJitterPixelsY() { return currentJitterPxY; }
+    public boolean cameraTeleported() { return lastCameraTeleported; }
+
     public GpuBuffer frameBuffer() { return frameBuffer; }
     public GpuBuffer drawBuffer() { return drawBuffer; }
+    public Matrix4f modelView() { return modelView; }
+    public Matrix4f projection() { return projection; }
+    public Vector3f cameraPos() { return cameraPos; }
     public Matrix4f shadowModelView() { return shadowModelView; }
     public Matrix4f shadowProjection() { return shadowProjection; }
     public int currentFrameCounter() { return frameCounter; }

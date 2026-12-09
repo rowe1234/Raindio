@@ -16,12 +16,14 @@ layout(set = 0, binding = 8) uniform sampler2D depthtex1;
 layout(set = 0, binding = 9) uniform sampler2D noisetex;
 layout(set = 0, binding = 10) uniform sampler2D shadowtex0;
 layout(set = 0, binding = 11) uniform sampler2D pointLightTex;
+layout(set = 0, binding = 12) uniform sampler2D volumetricTex;
 
 
 
 #include "lib/common.glsl"
 #include "lib/projection.glsl"
 #include "lib/pbr.glsl"
+#include "lib/lighting.glsl"
 #include "lib/atmosphere.glsl"
 #include "lib/clouds.glsl"
 #include "lib/sky.glsl"
@@ -45,11 +47,38 @@ layout(set = 0, binding = 11) uniform sampler2D pointLightTex;
 #define WATER_FRESNEL_MAX 0.98  // [0.85 0.90 0.95 0.98 1.0]
 //#define WATER_SHORE_FOAM
 
+// 4-tap depth-aware bilateral upsample of half-resolution volumetric lighting (outdoor non-sky pixels)
+vec4 sampleHalfResVolFog(ivec2 pixelCoord, ivec2 fullSize, float centerZ) {
+    ivec2 volSize = max(textureSize(volumetricTex, 0), ivec2(1));
+    vec2 volF = (vec2(pixelCoord) + 0.5) * (vec2(volSize) / vec2(fullSize)) - 0.5;
+    ivec2 volBase = clamp(ivec2(floor(volF)), ivec2(0), volSize - ivec2(1));
+    vec2 f = clamp(volF - vec2(volBase), vec2(0.0), vec2(1.0));
+    vec4 sum = vec4(0.0);
+    float wSum = 0.0;
+    for (int dy = 0; dy <= 1; dy++) {
+        float wy = (dy == 0) ? (1.0 - f.y) : f.y;
+        for (int dx = 0; dx <= 1; dx++) {
+            float wx = (dx == 0) ? (1.0 - f.x) : f.x;
+            ivec2 tVol = clamp(volBase + ivec2(dx, dy), ivec2(0), volSize - ivec2(1));
+            ivec2 tFull = clamp((tVol * fullSize) / volSize, ivec2(0), fullSize - ivec2(1));
+            float tD = texelFetch(depthtex0, tFull, 0).r;
+            if (!isSceneDepth(tD)) continue;
+            float tZ = linearizeDepth(tD);
+            float wZ = exp(-abs(tZ - centerZ) / (centerZ * 0.16 + 0.8));
+            float w = (wx * wy + 0.05) * wZ;
+            sum += texelFetch(volumetricTex, tVol, 0) * w;
+            wSum += w;
+        }
+    }
+    return (wSum > 1e-4) ? (sum / wSum) : vec4(0.0, 0.0, 0.0, 1.0);
+}
+
 layout(location = 0) out vec4 fragData0;
 
 void main() {
     vec2 uv = texCoord;
     ivec2 pixelCoord = ivec2(gl_FragCoord.xy);
+    ivec2 fullSize = max(textureSize(depthtex0, 0), ivec2(1));
 
     float waterDepth  = texture(depthtex0, uv).r;
     float seabedDepth = texture(depthtex1, uv).r;
@@ -110,7 +139,7 @@ void main() {
     vec3 dny_w = dFdy(preWaterViewN);
     float waterNormalVar = min(dot(dnx_w, dnx_w) + dot(dny_w, dny_w), 0.25);
 
-    // ==================== 1. SEUS PTGI-Style Water Shading ====================
+    // ==================== 1. Physical Ray-Traced Water Shading ====================
     if (isWater) {
         vec3 waterViewPos = ScreenToView(uv, waterDepth);
         vec3 waterViewDir = normalize(waterViewPos);
@@ -132,7 +161,7 @@ void main() {
             ? clamp(18.0 / max(flatNdotV_w, 0.25), 18.0, 40.0)
             : clamp(rawThickness, 0.0, 32.0);
 
-        // Use precomputed PTGI water surface data from colortex3
+        // Use precomputed procedural water surface data from colortex3
         vec3 waterWorldNormal = preWaterWorldN;
         float waveH_raw = preWaterData.b;
         float waterRoughness = preWaterData.a;
@@ -143,7 +172,7 @@ void main() {
             waterNormal = normalize(waterNormal - waterViewDir * (0.002 - NdotV_raw));
         }
 
-        // Roughness-driven gentle 4-tap reflection blur (keeps crisp PTGI mirror when calm)
+        // Roughness-driven gentle 4-tap reflection blur (keeps crisp mirror when calm)
         vec3 reflection = texture(colortex9, uv).rgb;
         if (waterRoughness > 0.065) {
             vec2 blurStep = vec2(1.0 / max(viewWidth, 1.0), 1.0 / max(viewHeight, 1.0)) * clamp((waterRoughness - 0.065) * 14.0, 0.5, 3.0);
@@ -198,11 +227,25 @@ void main() {
         if (dR >= waterDepth - 1e-5 || (!hasNoSeabed && isSkyDepth(dR))) uvR = refractUV;
         if (dB >= waterDepth - 1e-5 || (!hasNoSeabed && isSkyDepth(dB))) uvB = refractUV;
 
+        vec4 refrCenter = texture(colortex0, refractUV);
         vec3 refractionColor = vec3(
             texture(colortex0, uvR).r,
-            texture(colortex0, refractUV).g,
+            refrCenter.g,
             texture(colortex0, uvB).b
         );
+        // Reconstruct crisp FP16 deferred direct sunlight on submerged terrain seabed (refrCenter.a < -0.5)
+        if (!hasNoSeabed && refrCenter.a < -0.5) {
+            float seabedPcss = clamp(-refrCenter.a - 1.0, 0.0, 1.0);
+            if (seabedPcss > 0.001) {
+                vec3 sbSkyCol, sbSunCol;
+                float sbDayFac, sbSunInt;
+                computeUnifiedLighting(realSunDir, sbSkyCol, sbSunCol, sbDayFac, sbSunInt);
+                float sbRainClear = 1.0 - saturate(rainStrength);
+                vec3 sbSunLight = sbSunCol * (sbSunInt * (3.1 * sbRainClear + 0.30));
+                float sbNdotL = max(abs(realSunDir.y), 0.25);
+                refractionColor += refractionColor * (sbSunLight / max(sbSkyCol * 0.23, vec3(0.025))) * (sbNdotL * seabedPcss);
+            }
+        }
 
         vec3 rawBiomeWater = texture(colortex2, uv).rgb;
         vec3 biomeWater = pow(clamp(rawBiomeWater, vec3(0.04), vec3(1.0)), vec3(2.2));
@@ -228,8 +271,8 @@ void main() {
                     refractionColor = reflection;
                 }
             } else {
-                vec3 ptgiDeepBase = vec3(0.004, 0.052, 0.046);
-                vec3 deepOceanBase = mix(ptgiDeepBase, ptgiDeepBase * (0.65 + biomeWater * 0.70), 0.30);
+                vec3 deepWaterBase = vec3(0.004, 0.052, 0.046);
+                vec3 deepOceanBase = mix(deepWaterBase, deepWaterBase * (0.65 + biomeWater * 0.70), 0.30);
                 vec3 deepOcean = deepOceanBase * nightDim * (isDay ? mix(0.35, 1.0, mainLightVis) : 1.0) * mix(0.08, 1.0, skyLightFactor);
                 refractionColor = deepOcean;
             }
@@ -244,25 +287,17 @@ void main() {
 
             hdr = mix(refractionColor, reflection, fresnel);
             hdr = apply_underwater_fog(hdr, waterViewPos, nightDim, skyLightFactor);
-
-            float uwSkyVis = smoothstep(0.05, 0.45, eyeSkyLight);
-            if (uwSkyVis > 0.01) {
-                vec4 volFog = CalculateUnderwaterVolumetricLight(
-                    vec3(0.0), waterViewPos, waterWorldPos.y, vlDither,
-                    mainLightViewDir, realSunDir, mainLightColor, mainLightVis, mainLightPower
-                );
-                hdr += volFog.rgb * uwSkyVis;
-            }
         } else {
-            // True PTGI wave-driven dielectric Fresnel (IOR 1.333 -> F0 = 0.02)
+            // Physical wave-driven dielectric Fresnel (IOR 1.333 -> F0 = 0.02)
             float fresnelNdotV = mix(flatNdotV_w, NdotV, 0.78);
             float fresnel = clamp(0.02 + 0.98 * pow(max(1.0 - fresnelNdotV, 0.0), 5.0), 0.02, WATER_FRESNEL_MAX);
 
             mat4 shadowMat = shadowProjection * shadowModelView * gbufferModelViewInverse;
             float waterShadow = getSampleShadow(waterViewPos, shadowMat);
+            vec3 waterRtSun = vec3(waterShadow);
             float rainClear = 1.0 - saturate(rainStrength);
 
-            // Wave-coherent PTGI chromatic seabed caustics
+            // Wave-coherent chromatic seabed caustics
             if (!hasNoSeabed && isDay && effThickness > 0.03 && rainClear > 0.05) {
                 vec3 seabedWorldPos = (gbufferModelViewInverse * vec4(effSeabedViewPos, 1.0)).xyz + cameraPosition;
                 float rayToSurface = max(0.0, waterWorldPos.y - seabedWorldPos.y) / max(realSunDir.y, 0.15);
@@ -271,49 +306,37 @@ void main() {
                 vec3 causticRGB = get_water_caustics_rgb(causticPos.xz, cTime, viewDist);
                 float sunElevFade = smoothstep(0.05, 0.35, realSunDir.y);
                 float causticFade = exp(-effThickness * 0.115) * smoothstep(0.02, 0.38, effThickness) * sunElevFade;
-                refractionColor += (refractionColor * 1.15 + vec3(0.022)) * mainLightColor * causticRGB * (1.28 * causticFade * waterShadow * rainClear);
+                refractionColor += (refractionColor * 1.15 + vec3(0.022)) * mainLightColor * causticRGB * (1.28 * causticFade * waterRtSun * rainClear);
             }
 
-            // Teal / Blue-Green PTGI Beer-Lambert spectral absorption
+            // Teal / Blue-Green Beer-Lambert spectral absorption
             float rainTurbidity = mix(1.0, 1.42, saturate(rainStrength));
             float clarityInv = 1.0 / max(WATER_CLARITY, 0.25);
-            vec3 ptgiAbsorbK = vec3(0.68, 0.135, 0.165);
-            vec3 absorbK = mix(ptgiAbsorbK, ptgiAbsorbK * (0.82 + (vec3(1.0) - biomeWater) * 0.36), 0.32)
+            vec3 waterAbsorbK = vec3(0.68, 0.135, 0.165);
+            vec3 absorbK = mix(waterAbsorbK, waterAbsorbK * (0.82 + (vec3(1.0) - biomeWater) * 0.36), 0.32)
                          * rainTurbidity * WATER_TINT_STRENGTH * clarityInv;
             vec3 absorb = exp(-absorbK * effThickness);
             vec3 waterColor = refractionColor * absorb;
 
             // Rich blue-green volume in-scattering & water mist
-            vec3 ptgiScatterAlbedo = vec3(0.012, 0.185, 0.160);
-            vec3 waterAlbedo = mix(ptgiScatterAlbedo, ptgiScatterAlbedo * (0.68 + biomeWater * 0.64), 0.28);
+            vec3 waterScatterAlbedo = vec3(0.012, 0.185, 0.160);
+            vec3 waterAlbedo = mix(waterScatterAlbedo, waterScatterAlbedo * (0.68 + biomeWater * 0.64), 0.28);
             vec3 skyZenith = SampleSkyLUT(colortex6, vec3(0.0, 0.75, 0.0));
             vec3 skyScatterLight = skyZenith * 0.34 * skyLightFactor;
-            vec3 sunScatterLight = mainLightColor * (isDay ? 0.65 : 0.035) * mainLightVis * waterShadow * mix(1.0, 0.25, saturate(rainStrength));
+            vec3 sunScatterLight = mainLightColor * (isDay ? 0.65 : 0.035) * mainLightVis * waterRtSun * mix(1.0, 0.25, saturate(rainStrength));
             vec3 waterScatterColor = waterAlbedo * (skyScatterLight + sunScatterLight + vec3(0.002, 0.009, 0.008) * nightDim * skyLightFactor) * WATER_BRIGHTNESS;
 
             float scatterFactor = clamp(1.0 - exp(-effThickness * 0.165 * rainTurbidity * clarityInv * WATER_FOG_DENSITY), 0.0, 0.94);
             vec3 refractedColor = mix(waterColor, waterScatterColor, scatterFactor);
 
-            // PTGI Wave-Crest Translucent Subsurface Scattering
+            // Wave-Crest Translucent Subsurface Scattering
             if (isDay && mainLightVis > 0.05 && rainClear > 0.05) {
                 float sssAlign = pow(max(0.0, dot(waterViewDir, mainLightViewDir)), 5.0);
                 float crestMask = smoothstep(0.32, 0.95, waveH_raw);
                 float grazingMask = pow(max(1.0 - NdotV, 0.0), 2.0);
                 float depthMask = smoothstep(0.25, 2.5, effThickness);
                 vec3 sssTint = vec3(0.025, 0.32, 0.27) * mainLightColor;
-                refractedColor += sssTint * (sssAlign * crestMask * grazingMask * depthMask * 0.65 * mainLightVis * waterShadow * rainClear * skyLightFactor * WATER_BRIGHTNESS);
-            }
-
-            vec3 underwaterEndPos = hasNoSeabed
-                ? (waterViewPos + waterViewDir * 16.0)
-                : (waterViewPos + normalize(effSeabedViewPos - waterViewPos) * min(effRawThickness, 20.0));
-
-            if (skyLightFactor > 0.05) {
-                vec4 waterVolFog = CalculateUnderwaterVolumetricLight(
-                    waterViewPos, underwaterEndPos, waterWorldPos.y, vlDither,
-                    mainLightViewDir, realSunDir, mainLightColor, mainLightVis, mainLightPower
-                );
-                refractedColor += waterVolFog.rgb * (0.85 * skyLightFactor);
+                refractedColor += sssTint * (sssAlign * crestMask * grazingMask * depthMask * 0.65 * mainLightVis * waterRtSun * rainClear * skyLightFactor * WATER_BRIGHTNESS);
             }
 
             dbgWaterRefr = refractedColor;
@@ -338,7 +361,7 @@ void main() {
             }
 #endif
 
-            // ==================== Anti-Aliased Dual-Lobe PTGI Sun / Moon GGX Specular ====================
+            // ==================== Anti-Aliased Dual-Lobe Sun / Moon GGX Specular ====================
             vec3 V_w = -waterViewDir;
             vec3 L_w = mainLightViewDir;
             float NdotL_w = max(dot(waterNormal, L_w), 0.0);
@@ -378,13 +401,14 @@ void main() {
                 hdr += waterSpecContrib;
             }
 
-            // Clustered PBR point-light colored GGX wave reflections on PTGI water
-            hdr += texelFetch(pointLightTex, pixelCoord, 0).rgb;
+            // Clustered PBR point-light colored GGX wave reflections on water
+            ivec2 plSizeW = max(textureSize(pointLightTex, 0), ivec2(1));
+            ivec2 plCoordW = clamp((pixelCoord * plSizeW) / max(fullSize, ivec2(1)), ivec2(0), plSizeW - ivec2(1));
+            hdr += texelFetch(pointLightTex, plCoordW, 0).rgb;
 
             hdr = apply_terrain_fog(hdr, waterViewPos);
-            vec4 volFog = CalculateVolumetricFogAndLight(waterViewPos, vlDither, mainLightViewDir, mainLightColor, mainLightVis, mainLightPower);
-            float farVolBlend = smoothstep(max(far, 64.0) * 0.62, max(far, 64.0) * 0.98, viewDist);
-            hdr = hdr * mix(1.0, volFog.a, mix(0.6, 1.0, farVolBlend)) + volFog.rgb * mix(0.7, 1.0, farVolBlend);
+            vec4 volLight = sampleHalfResVolFog(pixelCoord, fullSize, max(-waterViewPos.z, 0.05));
+            hdr += volLight.rgb * 0.75;
         }
     }
     // ==================== 2. Glass & Translucent Ice/Slime Shading ====================
@@ -398,7 +422,20 @@ void main() {
         vec3 glassNormal = normalize(mat3(gbufferModelView) * glassWorldNormal);
 
         vec3 reflection = texture(colortex9, uv).rgb;
-        vec3 refractionColor = hdr;
+        vec4 glassBehindC0 = texelFetch(colortex0, pixelCoord, 0);
+        vec3 refractionColor = glassBehindC0.rgb;
+        if (!isSkyDepth(seabedDepth) && glassBehindC0.a < -0.5) {
+            float behindPcss = clamp(-glassBehindC0.a - 1.0, 0.0, 1.0);
+            if (behindPcss > 0.001) {
+                vec3 gbSkyCol, gbSunCol;
+                float gbDayFac, gbSunInt;
+                computeUnifiedLighting(realSunDir, gbSkyCol, gbSunCol, gbDayFac, gbSunInt);
+                float gbRainClear = 1.0 - saturate(rainStrength);
+                vec3 gbSunLight = gbSunCol * (gbSunInt * (3.1 * gbRainClear + 0.30));
+                float gbNdotL = max(abs(realSunDir.y) * 0.85 + 0.15, 0.25);
+                refractionColor += refractionColor * (gbSunLight / max(gbSkyCol * 0.23, vec3(0.025))) * (gbNdotL * behindPcss);
+            }
+        }
 
         if (isSkyDepth(seabedDepth)) {
             refractionColor = ComputeFullSkyHDR(colortex6, worldDir, realSunDir, sunColor, sunHeight, twilightBlend, rainStrength, frameTimeCounter, true);
@@ -423,7 +460,9 @@ void main() {
         float NdotH = max(0.0, dot(glassNormal, halfVec));
 
         mat4 glassShadowMat = shadowProjection * shadowModelView * gbufferModelViewInverse;
-        float glassShadow = (skyLightFactor > 0.02) ? getSampleShadow(glassViewPos, glassShadowMat) : 0.0;
+        float glassShadowScalar = (skyLightFactor > 0.02) ? getSampleShadow(glassViewPos, glassShadowMat) : 0.0;
+        vec3 glassShadow = vec3(glassShadowScalar);
+        float glassRtThick = mix(1.4, 0.2, glassShadowScalar);
         vec3 glassDirect = mainLightColor * mainLightVis * (isDay ? 0.65 : 0.03) * NdotL * skyLightFactor * glassShadow;
         vec3 glassAmbient = (isDay ? vec3(0.22, 0.32, 0.46) : vec3(0.008, 0.014, 0.025)) * mix(0.25, 1.0, skyLightFactor);
 
@@ -437,6 +476,12 @@ void main() {
             vec3 iceBehind = (texture(depthtex1, iceUV).r < waterDepth) ? texture(colortex0, iceUV).rgb : refractionColor;
             vec3 iceTint = mix(iceBehind * vec3(0.78, 0.92, 1.0), vec3(0.55, 0.80, 0.98) * (glassDirect + glassAmbient), 0.35);
             refractionColor = mix(iceTint, glassAlbedo.rgb * (glassDirect + glassAmbient), glassAlbedo.a * 0.40);
+            if (isDay && skyLightFactor > 0.05) {
+                float iceBeer = exp(-glassRtThick * 0.52);
+                float iceBack = pow(clamp(dot(glassViewDir, mainLightViewDir), 0.0, 1.0), 3.0);
+                float iceWrap = clamp((-dot(glassNormal, mainLightViewDir) + 0.55) / 1.55, 0.0, 1.0);
+                refractionColor += vec3(0.24, 0.72, 1.15) * mainLightColor * ((iceBack * 0.75 + iceWrap * 0.32) * iceBeer * mainLightVis * skyLightFactor * (1.0 - saturate(rainStrength)));
+            }
             maxFresnel = 0.62;
             specPow = 192.0;
             specBoost = 0.07;
@@ -444,6 +489,11 @@ void main() {
             vec3 slimeBehind = refractionColor * mix(vec3(1.0), vec3(0.45, 0.95, 0.42), 0.65);
             vec3 slimeSurface = glassAlbedo.rgb * (glassDirect * 1.1 + glassAmbient);
             refractionColor = mix(slimeBehind, slimeSurface, 0.48);
+            if (isDay && skyLightFactor > 0.05) {
+                float slimeBeer = exp(-glassRtThick * 0.58);
+                float slimeBack = pow(clamp(dot(glassViewDir, mainLightViewDir), 0.0, 1.0), 2.5);
+                refractionColor += vec3(0.32, 1.18, 0.36) * mainLightColor * ((slimeBack * 0.70 + 0.22) * slimeBeer * mainLightVis * skyLightFactor * (1.0 - saturate(rainStrength)));
+            }
             maxFresnel = 0.42;
             specPow = 48.0;
             specBoost = 0.035;
@@ -451,6 +501,11 @@ void main() {
             vec3 honeyBehind = refractionColor * vec3(0.92, 0.62, 0.16);
             vec3 honeySurface = mix(glassAlbedo.rgb, vec3(1.0, 0.68, 0.14), 0.35) * (glassDirect * 1.15 + glassAmbient);
             refractionColor = mix(honeyBehind, honeySurface, 0.55);
+            if (isDay && skyLightFactor > 0.05) {
+                float honeyBeer = exp(-glassRtThick * 0.55);
+                float honeyBack = pow(clamp(dot(glassViewDir, mainLightViewDir), 0.0, 1.0), 2.8);
+                refractionColor += vec3(1.25, 0.72, 0.14) * mainLightColor * ((honeyBack * 0.85 + 0.28) * honeyBeer * mainLightVis * skyLightFactor * (1.0 - saturate(rainStrength)));
+            }
             maxFresnel = 0.48;
             specPow = 72.0;
             specBoost = 0.045;
@@ -481,12 +536,12 @@ void main() {
 
         // Clustered PBR point-light highlights & colored glow on glass / ice / translucent panes
         float glassPlWeight = (blockId == MAT_NETHER_PORTAL) ? 0.35 : (isMatGlass(blockId) ? 0.90 : 0.75);
-        hdr += texelFetch(pointLightTex, pixelCoord, 0).rgb * glassPlWeight;
+        ivec2 plSizeG = max(textureSize(pointLightTex, 0), ivec2(1));
+        ivec2 plCoordG = clamp((pixelCoord * plSizeG) / max(fullSize, ivec2(1)), ivec2(0), plSizeG - ivec2(1));
+        hdr += texelFetch(pointLightTex, plCoordG, 0).rgb * glassPlWeight;
 
         if (!underwater) {
             hdr = apply_terrain_fog(hdr, glassViewPos);
-            vec4 volFog = CalculateVolumetricFogAndLight(glassViewPos, vlDither, mainLightViewDir, mainLightColor, mainLightVis, mainLightPower);
-            hdr = hdr * volFog.a + volFog.rgb;
         }
     }
     // ==================== 3. Opaque Terrain & Entities ====================
@@ -495,13 +550,26 @@ void main() {
         vec3 worldNormal = octDecode(encodedDataN);
         vec3 viewNormal = normalize(mat3(gbufferModelView) * worldNormal);
 
-        // Read pure unlit linear surface albedo from colortex2 (written by chunk_terrain.frag MRT #2)
-        // Eliminates light-color-squared hue shifts under torches/soul-lanterns/sunset and dark-shadow distortion.
+        // Read exact integer texels on opaque terrain (pure FP16 ambient + emissive, ZERO 8-bit cancellation!)
+        vec4 rawC0 = texelFetch(colortex0, pixelCoord, 0);
+        hdr = rawC0.rgb;
+        float rawC0Alpha = rawC0.a;
         vec4 gbufAlbedo = texelFetch(colortex2, pixelCoord, 0);
         vec3 pureAlbedo = (gbufAlbedo.a > 0.5) ? clamp(gbufAlbedo.rgb, vec3(0.02), vec3(1.0)) : vec3(0.55);
 
+        vec3 worldLightDir = (realSunDir.y >= 0.0) ? realSunDir : -realSunDir;
+        float sunNdotL = max(dot(worldNormal, worldLightDir), 0.0);
+        vec3 skyColTmp = vec3(0.0), sunColTmp = vec3(0.0), sunLightCol = vec3(0.0);
+        float pcssShadow = 0.0;
+        if (rawC0Alpha < -0.5) {
+            pcssShadow = clamp(-rawC0Alpha - 1.0, 0.0, 1.0);
+            float dayFacTmp, sunIntTmp;
+            computeUnifiedLighting(realSunDir, skyColTmp, sunColTmp, dayFacTmp, sunIntTmp);
+            float nightSkyLift = mix(1.10, 1.0, smoothstep(-0.10, 0.18, realSunDir.y));
+            sunLightCol = sunColTmp * (sunIntTmp * (3.1 * (1.0 - saturate(rainStrength)) + 0.30) * nightSkyLift);
+        }
+
         float centerZ = max(-viewPos.z, 0.05);
-        ivec2 fullSize = max(textureSize(depthtex0, 0), ivec2(1));
         vec2 invFullSize = 1.0 / vec2(fullSize);
 
 #if HALF_RES_COLORTEX9 == 1
@@ -539,52 +607,106 @@ void main() {
         vec3 multiBounceAO = clamp(occ * ((occ * a_mb + b_mb) * occ + c_mb), vec3(0.18), vec3(1.0));
         hdr *= multiBounceAO;
 
-        // Coplanar Multi-Ring À-Trous Denoiser on pointLightTex (ReSTIR DI + GI):
-        // Honors POINT_LIGHT_BILATERAL: 17-tap on LOW/BALANCED, crisp 9-tap on HIGH/CINEMATIC
-        // while strictly stopping at block edges & corners via 3D plane-distance + normal checks.
-        vec3 curWorldRel = (gbufferModelViewInverse * vec4(viewPos, 1.0)).xyz;
-        vec3 plSum = texelFetch(pointLightTex, pixelCoord, 0).rgb;
-        float plWSum = 1.0;
-        const ivec2 PL_OFFSETS[16] = ivec2[16](
-            ivec2( 1,  0), ivec2(-1,  0), ivec2( 0,  1), ivec2( 0, -1),
-            ivec2( 2,  1), ivec2(-2,  1), ivec2( 2, -1), ivec2(-2, -1),
-            ivec2( 4,  0), ivec2(-4,  0), ivec2( 0,  4), ivec2( 0, -4),
-            ivec2( 5,  4), ivec2(-5,  4), ivec2( 5, -4), ivec2(-5, -4)
-        );
-        const float PL_WEIGHTS[16] = float[16](
-            0.92, 0.92, 0.92, 0.92,
-            0.78, 0.78, 0.78, 0.78,
-            0.58, 0.58, 0.58, 0.58,
-            0.38, 0.38, 0.38, 0.38
-        );
-#if POINT_LIGHT_BILATERAL == 1
-        const int PL_TAP_COUNT = 16;
-#else
-        const int PL_TAP_COUNT = 8;
-#endif
-        for (int s = 0; s < PL_TAP_COUNT; s++) {
-            ivec2 tapCoord = clamp(pixelCoord + PL_OFFSETS[s], ivec2(0), fullSize - ivec2(1));
-            float tapD = texelFetch(depthtex0, tapCoord, 0).r;
-            if (!isSceneDepth(tapD)) continue;
-            vec3 tapN = octDecode(texelFetch(colortex1, tapCoord, 0).rg);
-            if (dot(worldNormal, tapN) < 0.95) continue;
-            float tapZ = linearizeDepth(tapD);
-            if (abs(tapZ - centerZ) > centerZ * 0.12 + 0.18) continue;
+        // Fast 4-Tap (2x2) Joint Bilateral Upsample on SVGF + A-Trous Denoised Irradiance + RT Voxel Sun Visibility
+        ivec2 plSize = max(textureSize(pointLightTex, 0), ivec2(1));
+        vec2 plCoordF = (vec2(pixelCoord) + 0.5) * (vec2(plSize) * invFullSize) - 0.5;
+        ivec2 plBase = clamp(ivec2(floor(plCoordF)), ivec2(0), plSize - ivec2(1));
+        vec2 plFrac = clamp(plCoordF - vec2(plBase), vec2(0.0), vec2(1.0));
+        vec4 plCenter4 = texelFetch(pointLightTex, plBase, 0);
+        vec3 plSum = vec3(0.0);
+        float rtSunSum = 0.0;
+        float plWSum = 0.0;
 
-            vec2 tapUV = (vec2(tapCoord) + 0.5) * invFullSize;
-            vec3 tapWorldRel = (gbufferModelViewInverse * vec4(ScreenToView(tapUV, tapD), 1.0)).xyz;
-            float planeDist = abs(dot(tapWorldRel - curWorldRel, worldNormal));
-            float wPlane = exp(-planeDist * 40.0);
-            float w = wPlane * PL_WEIGHTS[s];
-            if (w < 0.02) continue;
+        for (int dy = 0; dy <= 1; dy++) {
+            float wy = (dy == 0) ? (1.0 - plFrac.y) : plFrac.y;
+            for (int dx = 0; dx <= 1; dx++) {
+                float wx = (dx == 0) ? (1.0 - plFrac.x) : plFrac.x;
+                ivec2 tapPlCoord = clamp(plBase + ivec2(dx, dy), ivec2(0), plSize - ivec2(1));
+                ivec2 tapCoord = clamp((tapPlCoord * fullSize) / plSize, ivec2(0), fullSize - ivec2(1));
+                float tapD = texelFetch(depthtex0, tapCoord, 0).r;
+                if (!isSceneDepth(tapD)) continue;
+                vec4 tapC1 = texelFetch(colortex1, tapCoord, 0);
+                int tapMat = int(tapC1.z * 255.0 + 0.5);
+                if (isMatWater(tapMat) || isMatTranslucentNonWater(tapMat)) continue;
+                vec3 tapN = octDecode(tapC1.rg);
+                if (dot(worldNormal, tapN) < 0.92) continue;
+                float tapZ = linearizeDepth(tapD);
+                if (abs(tapZ - centerZ) > centerZ * 0.12 + 0.18) continue;
 
-            plSum += texelFetch(pointLightTex, tapCoord, 0).rgb * w;
-            plWSum += w;
+                vec2 tapUV = (vec2(tapCoord) + 0.5) * invFullSize;
+                vec3 tapViewPos = ScreenToView(tapUV, tapD);
+                float planeDist = abs(dot(tapViewPos - viewPos, viewNormal));
+                float w = (wx * wy + 0.05) * exp(-planeDist * 32.0);
+                if (w < 0.01) continue;
+
+                vec4 tapPl4 = texelFetch(pointLightTex, tapPlCoord, 0);
+                plSum += tapPl4.rgb * w;
+                rtSunSum += tapPl4.a * w;
+                plWSum += w;
+            }
         }
-        vec3 filteredPointLight = plSum / plWSum;
+        vec3 filteredIrradiance = (plWSum > 1e-4) ? (plSum / plWSum) : plCenter4.rgb;
+        float rtSunVis = (plWSum > 1e-4) ? clamp(rtSunSum / plWSum, 0.0, 1.0) : clamp(plCenter4.a, 0.0, 1.0);
 
-        // Unified ReSTIR DI + LPV/ReSTIR GI (keep GTAO gentle so blocks never get dark outlines)
-        hdr += filteredPointLight * mix(vec3(1.0), multiBounceAO, 0.12);
+        // Hybrid Ray-Traced Voxel Sun Shadow x PCSS Shadow (pixel-exact leaves/mountains + zero cave leak!)
+        float finalSunShadow = min(pcssShadow, rtSunVis);
+        vec3 rtSunRgb = vec3(finalSunShadow);
+
+        if (rawC0Alpha < -0.5) {
+            if (finalSunShadow > 0.001 && sunNdotL > 0.001) {
+                // Clean physical dielectric + rain-wetness GGX specular (no bright-texel metallic confetti)
+                vec3 worldRelPos = (gbufferModelViewInverse * vec4(viewPos, 1.0)).xyz;
+                vec3 worldViewDir = normalize(-worldRelPos);
+                vec3 H = normalize(worldLightDir + worldViewDir);
+                float NdotH = max(dot(worldNormal, H), 0.0);
+                float NdotV = max(dot(worldNormal, worldViewDir), 0.001);
+                float VdotH = max(dot(worldViewDir, H), 0.0);
+
+                float sunWet = saturate(rainStrength) * smoothstep(0.50, 0.90, skyLightData) * clamp(worldNormal.y * 0.65 + 0.35, 0.0, 1.0);
+                float rough = mix(0.76, 0.14, sunWet);
+                float a = rough * rough;
+                float a2 = a * a;
+                float dDenom = NdotH * NdotH * (a2 - 1.0) + 1.0;
+                float D = a2 / max(3.14159265 * dDenom * dDenom, 1e-5);
+                float k = (rough + 1.0);
+                k = (k * k) * 0.125;
+                float G = (NdotV / (NdotV * (1.0 - k) + k)) * (sunNdotL / (sunNdotL * (1.0 - k) + k));
+                vec3 F0 = mix(vec3(0.04), vec3(0.06), sunWet);
+                vec3 F = F0 + (1.0 - F0) * pow(clamp(1.0 - VdotH, 0.0, 1.0), 5.0);
+                vec3 sunSpec = min((D * G * F) / max(4.0 * NdotV * sunNdotL, 0.001), vec3(1.6));
+                float specWeight = mix(0.22, 0.95, sunWet);
+
+                vec3 kD = vec3(1.0) - F * specWeight;
+                // Oren-Nayar-inspired rough diffuse response: keeps sunlit vertical walls naturally cohesive with floors
+                float roughNdotL = mix(sunNdotL, pow(sunNdotL, 0.52), 0.55);
+                hdr += (pureAlbedo * kD * roughNdotL + sunSpec * (specWeight * sunNdotL)) * sunLightCol * rtSunRgb;
+            }
+        }
+
+        // Re-modulate denoised irradiance with crisp per-pixel pureAlbedo
+        hdr += filteredIrradiance * pureAlbedo * mix(vec3(1.0), multiBounceAO, 0.12);
+
+        // Subtle, Smooth, Artifact-Free Multi-Material SSS (Outdoor Snow + Foliage Point-Light Wrap)
+        if (rawC0Alpha < -0.5) {
+            vec3 sssRelPos = (gbufferModelViewInverse * vec4(viewPos, 1.0)).xyz;
+            vec3 sssViewDir = normalize(-sssRelPos);
+            float albMax = max(pureAlbedo.r, max(pureAlbedo.g, pureAlbedo.b));
+            float albMin = min(pureAlbedo.r, min(pureAlbedo.g, pureAlbedo.b));
+            float albSat = albMax - albMin;
+            float snowIceMask = smoothstep(0.68, 0.88, albMin) * (1.0 - smoothstep(0.04, 0.10, albSat));
+            if (snowIceMask > 0.01 && skyLightData > 0.65 && isDay) {
+                float backAlign = pow(clamp(dot(-sssViewDir, worldLightDir), 0.0, 1.0), 3.0);
+                float terminatorWrap = clamp((dot(worldNormal, worldLightDir) + 0.45) / 1.45, 0.0, 1.0) * (1.0 - sunNdotL * 0.70);
+                float skyGate = smoothstep(0.65, 0.95, skyLightData);
+                float smoothShadow = mix(0.22, 1.0, finalSunShadow);
+                vec3 glacialTint = vec3(0.46, 0.80, 1.08);
+                hdr += pureAlbedo * glacialTint * sunLightCol * ((backAlign * 0.18 + terminatorWrap * 0.10) * smoothShadow * snowIceMask * skyGate);
+            }
+            float foliageMask = smoothstep(0.04, 0.14, pureAlbedo.g - max(pureAlbedo.r * 1.05, pureAlbedo.b * 1.12));
+            if (foliageMask > 0.01) {
+                hdr += pureAlbedo * vec3(1.10, 1.22, 0.70) * filteredIrradiance * (0.28 * foliageMask);
+            }
+        }
 
         if (underwater) {
             // Soft aquatic volume scatter ambient fill so shadowed seabed/walls stay teal instead of pitch black
@@ -601,31 +723,24 @@ void main() {
                 vec3 causticRGB = get_water_caustics_rgb(causticPos.xz, cTime, length(viewPos));
                 float sunElevFade = smoothstep(0.05, 0.35, realSunDir.y);
                 float uwFade = exp(-uwDepth * 0.07) * sunElevFade * uwSkyVis;
-                mat4 shadowMat = shadowProjection * shadowModelView * gbufferModelViewInverse;
-                float uwShadow = getSampleShadow(viewPos + viewNormal * 0.15, shadowMat);
-                hdr += (hdr * 1.15 + vec3(0.026)) * mainLightColor * causticRGB * (1.30 * uwFade * uwShadow * (1.0 - saturate(rainStrength)));
+                hdr += (hdr * 1.15 + vec3(0.026)) * mainLightColor * causticRGB * (1.30 * uwFade * rtSunRgb * (1.0 - saturate(rainStrength)));
             }
             hdr = apply_underwater_fog(hdr, viewPos, nightDim, eyeSkyLight);
-            if (uwSkyVis > 0.01) {
-                vec4 volFog = CalculateUnderwaterVolumetricLight(
-                    vec3(0.0), viewPos, dynamicUnderwaterSurfaceY, vlDither,
-                    mainLightViewDir, realSunDir, mainLightColor, mainLightVis, mainLightPower
-                );
-                hdr += volFog.rgb * uwSkyVis;
-            }
         } else {
-            // Strictly gate outdoor fog & sun/moon volumetric shafts by surface skyLightData
-            // so enclosed indoor rooms and caves never leak godrays when standing near a doorway.
-            float caveOpenFactor = smoothstep(0.04, 0.45, skyLightData);
+            // Outdoor aerial perspective occurs along the air column between camera and surface:
+            // - When standing outdoors looking into a distant cave mouth, outdoor air in front still scatters mist!
+            // - When deep underground (eyeSkyLight == 0 && skyLightData == 0), apply cool subterranean cave mist.
+            float terrainDist = length(viewPos);
+            float surfaceSkyOpen = smoothstep(0.28, 0.72, skyLightData);
+            float eyeOutdoorAir  = smoothstep(0.35, 0.80, eyeSkyLight);
+            float outdoorFogMask = max(surfaceSkyOpen, eyeOutdoorAir * smoothstep(6.0, 24.0, terrainDist));
+
             vec3 foggedOutdoor = apply_terrain_fog(hdr, viewPos);
-            vec3 caveFogCol = vec3(0.008, 0.011, 0.017) * nightDim;
-            float caveFogAmt = clamp(1.0 - exp(-length(viewPos) * 0.006), 0.0, 0.72);
+            vec3 caveFogCol = vec3(0.022, 0.029, 0.042) * mix(0.65, 1.0, nightDim);
+            float caveFogAmt = clamp(1.0 - exp(-max(terrainDist - 6.0, 0.0) * 0.018), 0.0, 0.84);
             vec3 foggedCave = mix(hdr, caveFogCol, caveFogAmt);
-            hdr = mix(foggedCave, foggedOutdoor, caveOpenFactor);
-            if (caveOpenFactor > 0.01) {
-                vec4 volFog = CalculateVolumetricFogAndLight(viewPos, vlDither, mainLightViewDir, mainLightColor, mainLightVis, mainLightPower);
-                hdr = hdr * mix(1.0, volFog.a, caveOpenFactor) + volFog.rgb * caveOpenFactor;
-            }
+
+            hdr = mix(foggedCave, foggedOutdoor, outdoorFogMask);
         }
 
         // Wet ground & puddles reflection blend
@@ -641,7 +756,14 @@ void main() {
                     vec3 vDir = normalize(viewPos);
                     hdr *= mix(1.0, 0.82, wetness);
                     float NdotV = max(0.0, dot(viewNormal, -vDir));
-                    vec3 wetReflection = texture(colortex9, uv).rgb;
+                    // 4-tap anti-flicker bilateral filter on wet-floor RT reflections (smooths half-res puddle noise)
+                    vec2 wetTexel = vec2(1.0 / max(viewWidth, 1.0), 1.0 / max(viewHeight, 1.0)) * mix(1.8, 0.8, puddle);
+                    vec3 wetReflection = texture(colortex9, uv).rgb * 2.0
+                        + texture(colortex9, clamp(uv + vec2( wetTexel.x, 0.0), vec2(0.002), vec2(0.998))).rgb
+                        + texture(colortex9, clamp(uv + vec2(-wetTexel.x, 0.0), vec2(0.002), vec2(0.998))).rgb
+                        + texture(colortex9, clamp(uv + vec2(0.0,  wetTexel.y), vec2(0.002), vec2(0.998))).rgb
+                        + texture(colortex9, clamp(uv + vec2(0.0, -wetTexel.y), vec2(0.002), vec2(0.998))).rgb;
+                    wetReflection *= (1.0 / 6.0);
                     float fresnel = clamp(mix(0.04, 0.55, pow(max(1.0 - NdotV, 0.0), 3.0)), 0.04, 0.55);
                     float reflectFactor = fresnel * wetness * mix(0.60, 1.0, puddle) * WET_REFLECTION_INTENSITY;
                     hdr = mix(hdr, wetReflection, reflectFactor);
@@ -652,9 +774,10 @@ void main() {
 
     // ==================== 4. Sky Pixels Only ====================
     if (isSkyPixel) {
-        vec3 skyHDR = ComputeFullSkyHDR(colortex6, worldDir, realSunDir, sunColor, sunHeight, twilightBlend, rainStrength, frameTimeCounter, true);
+        vec3 skyHDR = vec3(0.0);
 
         if (underwater) {
+            skyHDR = ComputeFullSkyHDR(colortex6, worldDir, realSunDir, sunColor, sunHeight, twilightBlend, rainStrength, frameTimeCounter, false);
             float distToSurface = (worldDir.y > 0.02)
                 ? clamp((dynamicUnderwaterSurfaceY - cameraPosition.y) / worldDir.y, 0.5, 35.0)
                 : 35.0;
@@ -691,18 +814,33 @@ void main() {
             }
 
             skyHDR = apply_underwater_fog(skyHDR, skyViewPos, nightDim, eyeSkyLight);
-            float uwSkyVis = smoothstep(0.05, 0.45, eyeSkyLight);
-            if (uwSkyVis > 0.01) {
-                vec4 skyVolFog = CalculateUnderwaterVolumetricLight(
-                    vec3(0.0), skyViewPos, dynamicUnderwaterSurfaceY, vlDither,
-                    mainLightViewDir, realSunDir, mainLightColor, mainLightVis, mainLightPower
-                );
-                skyHDR += skyVolFog.rgb * (0.3 * uwSkyVis);
-            }
         } else {
-            vec3 skyViewPos = viewDir * VL_MAX_DIST;
-            vec4 skyVolFog = CalculateVolumetricFogAndLight(skyViewPos, vlDither, mainLightViewDir, mainLightColor, mainLightVis, mainLightPower);
-            skyHDR = skyHDR * skyVolFog.a + skyVolFog.rgb;
+            // 4-tap sky-only bilateral upsample of half-res Volumetric Clouds + Sky VL (zero mountain/tree edge halos!)
+            ivec2 volSize = max(textureSize(volumetricTex, 0), ivec2(1));
+            vec2 volF = (vec2(pixelCoord) + 0.5) * (vec2(volSize) / vec2(fullSize)) - 0.5;
+            ivec2 volBase = clamp(ivec2(floor(volF)), ivec2(0), volSize - ivec2(1));
+            vec2 f = clamp(volF - vec2(volBase), vec2(0.0), vec2(1.0));
+            vec3 skySum = vec3(0.0);
+            float skyWSum = 0.0;
+            for (int dy = 0; dy <= 1; dy++) {
+                float wy = (dy == 0) ? (1.0 - f.y) : f.y;
+                for (int dx = 0; dx <= 1; dx++) {
+                    float wx = (dx == 0) ? (1.0 - f.x) : f.x;
+                    ivec2 tVol = clamp(volBase + ivec2(dx, dy), ivec2(0), volSize - ivec2(1));
+                    ivec2 tFull = clamp((tVol * fullSize) / volSize, ivec2(0), fullSize - ivec2(1));
+                    float tD = texelFetch(depthtex0, tFull, 0).r;
+                    if (!isSkyDepth(tD)) continue;
+                    float w = wx * wy + 0.05;
+                    skySum += texelFetch(volumetricTex, tVol, 0).rgb * w;
+                    skyWSum += w;
+                }
+            }
+            if (skyWSum > 1e-4) {
+                skyHDR = skySum / skyWSum;
+            } else {
+                // 1px pinhole between leaves with no half-res sky neighbor: instant LUT fallback
+                skyHDR = ComputeFullSkyHDR(colortex6, worldDir, realSunDir, sunColor, sunHeight, twilightBlend, rainStrength, frameTimeCounter, false);
+            }
         }
 
         hdr = max(skyHDR, vec3(0.0));
@@ -743,7 +881,8 @@ void main() {
     #elif DEBUG_VIEW == 8
         dbg = vec3(textureLod(colortex9, uv, 0.0).a);
     #elif DEBUG_VIEW == 9
-        dbg = clamp(texelFetch(pointLightTex, pixelCoord, 0).rgb * 1.4, 0.0, 1.0);
+        ivec2 plSizeD9 = max(textureSize(pointLightTex, 0), ivec2(1));
+        dbg = clamp(texelFetch(pointLightTex, clamp((pixelCoord * plSizeD9) / max(fullSize, ivec2(1)), ivec2(0), plSizeD9 - ivec2(1)), 0).rgb * 1.4, 0.0, 1.0);
     #elif DEBUG_VIEW == 10
         dbg = clamp(hdr * 0.5, 0.0, 1.0);
     #elif DEBUG_VIEW == 11
@@ -757,7 +896,8 @@ void main() {
     #elif DEBUG_VIEW == 15
         dbg = isWater ? texture(colortex9, uv).rgb : vec3(0.05);
     #elif DEBUG_VIEW == 16
-        dbg = clamp(texelFetch(pointLightTex, pixelCoord, 0).rgb * 0.85, 0.0, 1.0);
+        ivec2 plSizeD16 = max(textureSize(pointLightTex, 0), ivec2(1));
+        dbg = clamp(texelFetch(pointLightTex, clamp((pixelCoord * plSizeD16) / max(fullSize, ivec2(1)), ivec2(0), plSizeD16 - ivec2(1)), 0).rgb * 0.85, 0.0, 1.0);
     #endif
     fragData0 = vec4(clamp(dbg, 0.0, 1.0), 1.0);
 #else

@@ -77,6 +77,9 @@ tasks.register('compileShaders') {
 
         def glslcBin = resolveGlslc()
         def outRoot = shaderOutputDir.get().asFile
+        if (outRoot.exists()) {
+            outRoot.deleteDir()
+        }
         outRoot.mkdirs()
 
         def shaderFiles = fileTree(shaderSourceDir) {

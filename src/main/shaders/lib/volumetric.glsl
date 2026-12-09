@@ -11,11 +11,11 @@
 #ifndef VL_TEMPORAL_JITTER
 #define VL_TEMPORAL_JITTER 0
 #endif
-#define VL_STRENGTH 0.42   // [0.25 0.42 0.5 1.0 1.5 2.0]
-#define VL_MAX_DIST 80.0
-#define VOLUMETRIC_FOG_BASE_DENSITY 0.00045
-#define VOLUMETRIC_FOG_HEIGHT_FALLOFF 0.015
-#define VOLUMETRIC_FOG_HEIGHT_BASE 64.0
+#define VL_STRENGTH 0.85   // [0.25 0.42 0.85 1.0 1.5 2.0]
+#define VL_MAX_DIST 96.0
+#define VOLUMETRIC_FOG_BASE_DENSITY 0.00068
+#define VOLUMETRIC_FOG_HEIGHT_FALLOFF 0.0052
+#define VOLUMETRIC_FOG_HEIGHT_BASE 88.0
 
 float hgPhase(float cosTheta, float g) {
     float g2 = g * g;
@@ -73,7 +73,8 @@ vec4 CalculateVolumetricFogAndLight(vec3 viewPos, float dither, vec3 mainLightVi
     float transmittance = 1.0;
 
     float cosTheta = dot(rayDir, mainLightViewDir);
-    float phase = mix(hgPhase(cosTheta, 0.6), hgPhase(cosTheta, -0.3), 0.25);
+    // Dual-lobe Mie phase + subtle side-scatter lobe so Tyndall shafts are clearly visible at diagonal angles too
+    float phase = mix(hgPhase(cosTheta, 0.68), hgPhase(cosTheta, 0.18), 0.36) + 0.032;
 
     float prevDist = 0.0;
 
@@ -102,22 +103,13 @@ vec4 CalculateVolumetricFogAndLight(vec3 viewPos, float dither, vec3 mainLightVi
         if (density > 0.00001) {
             float shadowVis = getSampleShadow(currentViewPos, shadowMat);
 
-            float lightScale = saturate(mainLightPower / 80.0);
-            // Reduced direct VL gain (0.22 -> 0.055 * VL_STRENGTH) so open sky stays deep cobalt blue
-            vec3 directScattering = mainLightColor * phase * shadowVis * mainLightVis * (mainLightPower * 0.055 * VL_STRENGTH);
-            vec3 ambientScattering = (mainLightColor * (0.065 * mainLightVis * lightScale) + vec3(0.002, 0.006, 0.002) * mix(0.15, 1.0, lightScale)) * VL_STRENGTH;
-
-            vec3 stepScattering = (directScattering + ambientScattering) * density * stepLen;
-            float stepExtinction = exp(-density * stepLen * 1.5);
-
-            accumulatedLight += stepScattering * transmittance;
-            transmittance *= stepExtinction;
-
-            if (transmittance < 0.01) break;
+            // Pure Volumetric Light (Tyndall God Rays) only — ambient volumetric fog & haze extinction stay disabled!
+            vec3 directScattering = mainLightColor * phase * shadowVis * mainLightVis * (mainLightPower * 0.145 * VL_STRENGTH);
+            accumulatedLight += directScattering * density * stepLen;
         }
     }
 
-    return vec4(accumulatedLight, transmittance);
+    return vec4(accumulatedLight, 1.0);
 }
 
 vec4 CalculateUnderwaterVolumetricLight(

@@ -44,7 +44,7 @@ vec3 apply_terrain_fog(vec3 color, vec3 viewPos) {
     return mix(color, fogAtmColor, fogFactor);
 }
 
-// Crystal-clear PTGI underwater aquatic mist/fog with physical spectral absorption
+// Crystal-clear underwater aquatic mist/fog with physical spectral absorption
 vec3 apply_underwater_fog(vec3 color, vec3 viewPos, float nightDim, float skyLight) {
     float dist = length(viewPos);
     vec3 worldDir = normalize((gbufferModelViewInverse * vec4(normalize(viewPos), 0.0)).xyz);

@@ -1,6 +1,8 @@
 #version 450
 
-// Fullscreen triangle vertex shader for AMD FSR 1.0 EASU spatial upscaling pass.
+// Shared fullscreen triangle vertex shader for composite0..5 and final passes.
+// Emits 3 vertices without a vertex buffer (gl_VertexIndex = 0, 1, 2).
+// Vulkan clip space: Y down, UV (0, 0) at top-left, (1, 1) at bottom-right.
 layout(location = 0) out vec2 texCoord;
 
 void main() {

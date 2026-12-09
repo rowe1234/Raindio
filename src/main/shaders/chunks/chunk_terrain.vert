@@ -59,6 +59,8 @@ void main() {
     float dayFactor, sunIntensity;
     computeUnifiedLighting(worldSunDir, vSkyColor, vSunlight, dayFactor, sunIntensity);
 
-    float emissive = smoothstep(0.965, 0.995, vLightmap.x) * 0.55;
+    // Cover both level-15 emitters (1.0) and level-14 emitters such as torches (0.933);
+    // chunk_terrain.frag gates level-14 emission by flame chromaticity so neutral blocks next to level-15 lights never glow.
+    float emissive = smoothstep(0.905, 0.945, vLightmap.x) * 0.95;
     vParams = vec4(dayFactor, sunIntensity, emissive, 0.0);
 }

@@ -17,6 +17,7 @@ layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 #include "common/raindio_uniforms.glsl"
 #include "lib/common.glsl"
 #include "lib/projection.glsl"
+#include "lib/lighting.glsl"
 
 struct PointLight {
     vec4 posAndRadius;      // xyz: camera-relative world position, w: effective radius (m)
@@ -51,9 +52,113 @@ layout(set = 0, binding = 14) uniform usampler3D uVoxelMask;
 layout(set = 0, binding = 15) uniform usampler3D uSubVoxelMask;
 
 layout(set = 0, binding = 16, rgba32f) uniform writeonly image2D uCurDiRes;
-layout(set = 0, binding = 17, rgba32f) uniform writeonly image2D uCurGiPos;
+layout(set = 0, binding = 17, rgba16f) uniform writeonly image2D uCurGiPos;
 layout(set = 0, binding = 18, rgba16f) uniform writeonly image2D uCurGiRad;
 layout(set = 0, binding = 19, rgba16f) uniform writeonly image2D uCurGeo;
+
+// World-Space Radiance Cache (SHARC-Style GPU Spatial Hash Grid: 262,144 entries x 48B)
+const uint SHARC_CAPACITY = 262144u;
+const uint SHARC_MASK     = 262143u;
+
+struct SharcEntry {
+    uint keyLo;
+    uint keyHi;
+    uint lastFrame;
+    uint pad0;
+    uint accumR;
+    uint accumG;
+    uint accumB;
+    uint accumCount;
+    vec4 resolvedRad; // .rgb = temporally smoothed HDR radiance, .a = confidence [0..1]
+};
+
+layout(set = 0, binding = 20, std430) buffer SharcCacheBuf {
+    SharcEntry entries[];
+} uSharc;
+
+uint sharcFaceId(vec3 n) {
+    vec3 a = abs(n);
+    if (a.x >= a.y && a.x >= a.z) return (n.x >= 0.0) ? 0u : 1u;
+    if (a.y >= a.z)               return (n.y >= 0.0) ? 2u : 3u;
+    return (n.z >= 0.0) ? 4u : 5u;
+}
+
+uint sharcMix32(uint h) {
+    h ^= h >> 16u;
+    h *= 0x7feb352du;
+    h ^= h >> 15u;
+    h *= 0x846ca68bu;
+    h ^= h >> 16u;
+    return h;
+}
+
+void sharcHashKey(vec3 worldPos, vec3 worldN, out uint keyLo, out uint keyHi, out uint startSlot) {
+    float camDist = length(worldPos - cameraPosition);
+    uint lod = (camDist < 16.0) ? 0u : ((camDist < 36.0) ? 1u : 2u);
+    float invCell = (lod == 0u) ? 2.0 : ((lod == 1u) ? 1.0 : 0.5);
+    ivec3 c = ivec3(floor(worldPos * invCell));
+    uint face = sharcFaceId(worldN);
+
+    uint ux = uint(c.x) * 73856093u;
+    uint uy = uint(c.y) * 19349663u;
+    uint uz = uint(c.z) * 83492791u;
+    uint um = (face * 2654435761u) ^ (lod * 2246822519u);
+
+    uint h1 = sharcMix32(ux ^ uy ^ uz ^ um);
+    uint h2 = sharcMix32((uint(c.x) * 374761393u) ^ (uint(c.y) * 668265263u) ^ (uint(c.z) * 2147483647u) ^ (um * 3266489917u));
+    keyLo = (h1 == 0u) ? 1u : h1;
+    keyHi = (h2 == 0u) ? 1u : h2;
+    startSlot = keyLo & SHARC_MASK;
+}
+
+vec3 sharcQuery(vec3 worldPos, vec3 worldN, out float confidence) {
+    confidence = 0.0;
+    uint kLo, kHi, baseSlot;
+    sharcHashKey(worldPos, worldN, kLo, kHi, baseSlot);
+
+    for (uint p = 0u; p < 4u; p++) {
+        uint slot = (baseSlot + p) & SHARC_MASK;
+        uint eLo = uSharc.entries[slot].keyLo;
+        if (eLo == 0u) break;
+        if (eLo == kLo && uSharc.entries[slot].keyHi == kHi) {
+            vec4 rad = uSharc.entries[slot].resolvedRad;
+            confidence = clamp(rad.a, 0.0, 1.0);
+            return max(rad.rgb, vec3(0.0));
+        }
+    }
+    return vec3(0.0);
+}
+
+void sharcAccumulate(vec3 worldPos, vec3 worldN, vec3 surfaceRad) {
+    if (any(isnan(surfaceRad)) || any(isinf(surfaceRad))) return;
+    vec3 clampedRad = clamp(surfaceRad, vec3(0.0), vec3(12.0));
+
+    uint kLo, kHi, baseSlot;
+    sharcHashKey(worldPos, worldN, kLo, kHi, baseSlot);
+
+    uint targetSlot = 0xFFFFFFFFu;
+    for (uint p = 0u; p < 4u; p++) {
+        uint slot = (baseSlot + p) & SHARC_MASK;
+        uint existing = atomicCompSwap(uSharc.entries[slot].keyLo, 0u, kLo);
+        if (existing == 0u) {
+            uSharc.entries[slot].keyHi = kHi;
+            uSharc.entries[slot].lastFrame = uint(max(frameCounter, 1));
+            targetSlot = slot;
+            break;
+        }
+        if (existing == kLo && uSharc.entries[slot].keyHi == kHi) {
+            targetSlot = slot;
+            break;
+        }
+    }
+    if (targetSlot == 0xFFFFFFFFu) return;
+
+    uvec3 qRad = uvec3(clamp(clampedRad * 256.0 + 0.5, vec3(0.0), vec3(65535.0)));
+    atomicAdd(uSharc.entries[targetSlot].accumR, qRad.r);
+    atomicAdd(uSharc.entries[targetSlot].accumG, qRad.g);
+    atomicAdd(uSharc.entries[targetSlot].accumB, qRad.b);
+    atomicAdd(uSharc.entries[targetSlot].accumCount, 1u);
+}
 
 const vec3 STAINED_GLASS_TINT[16] = vec3[16](
     vec3(0.92, 0.92, 0.92), vec3(0.95, 0.48, 0.14), vec3(0.82, 0.28, 0.80), vec3(0.32, 0.72, 0.96),
@@ -134,16 +239,19 @@ vec3 computeAreaLightTarget(vec3 worldPosLight, float lightRadius, vec3 worldPos
     vec3 tAxis = normalize(cross(upRef, baseDir));
     vec3 bAxis = cross(baseDir, tAxis);
 
-    float diskRadius = clamp(lightRadius * 0.018, 0.18, 0.28) * smoothstep(0.45, 1.8, baseDist);
+    float diskRadius = clamp(lightRadius * 0.012, 0.10, 0.18) * smoothstep(0.45, 1.8, baseDist);
     float r = sqrt(clamp(uv01.x, 0.0, 1.0)) * diskRadius;
     float phi = uv01.y * 6.2831853;
     vec3 pt = worldPosLight + (tAxis * cos(phi) + bAxis * sin(phi)) * r;
-    return clamp(pt, vec3(targetCell) + vec3(0.06), vec3(targetCell) + vec3(0.94));
+    return clamp(pt, vec3(targetCell) + vec3(0.15), vec3(targetCell) + vec3(0.85));
 }
+
+const ivec3 VOXEL_MASK_DIM = ivec3(127, 63, 127);
+const vec3  LPV_INV_DIM    = vec3(1.0 / 128.0, 1.0 / 64.0, 1.0 / 128.0);
 
 bool hitSubVoxelCell(ivec3 cell, vec3 startP, vec3 rayDir, vec3 invDir, ivec3 stepDir, float tEnter, float tExit) {
     if (tExit <= tEnter) return false;
-    uvec2 bits = texelFetch(uSubVoxelMask, cell & 63, 0).rg;
+    uvec2 bits = texelFetch(uSubVoxelMask, cell & VOXEL_MASK_DIM, 0).rg;
     if ((bits.x | bits.y) == 0u) return false;
 
     vec3 localP = clamp((startP + rayDir * (tEnter + 0.002) - vec3(cell)) * 4.0, vec3(0.0), vec3(3.999));
@@ -202,29 +310,31 @@ bool hitDynamicEntity(vec3 startRel, vec3 targetRel, vec3 rayDir, float maxDist,
 }
 
 vec3 traceVisibilityToPoint(vec3 worldPosStart, vec3 targetPos, ivec3 targetCell, vec3 worldN) {
-    // Tight 0.025m normal bias along the ray hemisphere (handles both above-water and underwater lights cleanly);
-    // only push an extra 0.055m if Reverse-Z depth precision lands startCell inside a solid voxel.
-    float biasSign = (dot(targetPos - worldPosStart, worldN) < -0.05) ? -1.0 : 1.0;
-    vec3 startP = worldPosStart + worldN * (0.025 * biasSign);
+    // Always bias slightly outward along surface normal so rays never start inside an adjacent solid wall
+    vec3 startP = worldPosStart + worldN * 0.035;
     ivec3 startCell = ivec3(floor(startP));
-    if ((texelFetch(uVoxelMask, startCell & 63, 0).r & 0x7Fu) == 1u) {
-        startP += worldN * 0.055;
+    if ((texelFetch(uVoxelMask, startCell & VOXEL_MASK_DIM, 0).r & 0x7Fu) == 1u) {
+        startP += worldN * 0.06;
+        startCell = ivec3(floor(startP));
+        if ((texelFetch(uVoxelMask, startCell & VOXEL_MASK_DIM, 0).r & 0x7Fu) == 1u) {
+            return vec3(0.0);
+        }
     }
 
     vec3 relStart = abs(startP - cameraPosition);
     vec3 relLight = abs(targetPos - cameraPosition);
-    if (max(relStart.x, max(relStart.y, relStart.z)) > 30.0 ||
-        max(relLight.x, max(relLight.y, relLight.z)) > 30.0) {
+    if (max(relStart.x, relStart.z) > 60.0 || relStart.y > 30.0 ||
+        max(relLight.x, relLight.z) > 60.0 || relLight.y > 30.0) {
         return vec3(1.0);
     }
 
     vec3 delta = targetPos - startP;
     float dist = length(delta);
-    if (dist < 0.35) return vec3(1.0);
+    if (dist < 0.20) return vec3(1.0);
     vec3 rayDir = delta / dist;
-    // 0.45m target stop matches the 0.5m half-size of 1m^3 emissive blocks so recessed floor/wall lights
-    // behind stained glass don't self-clip against adjacent solid recess rims at grazing angles.
-    float maxT = max(dist - 0.45, 0.0);
+    // Tight 0.12m stop prevents skipping 1-block-thick walls adjacent to the light source
+    // (emissive blocks themselves have mask == 0 and cell == targetCell terminates cleanly).
+    float maxT = max(dist - 0.12, 0.0);
 
     int entityCount = clamp(entityMeta.x, 0, 64);
     if (entityCount > 0 && hitDynamicEntity(startP - cameraPosition, targetPos - cameraPosition, rayDir, max(dist - 0.18, 0.0), entityCount)) {
@@ -245,7 +355,7 @@ vec3 traceVisibilityToPoint(vec3 worldPosStart, vec3 targetPos, ivec3 targetCell
     );
     vec3 tMax = abs(nextBound - startP) * invDir;
 
-    uint startMask = texelFetch(uVoxelMask, cell & 63, 0).r & 0x7Fu;
+    uint startMask = texelFetch(uVoxelMask, cell & VOXEL_MASK_DIM, 0).r & 0x7Fu;
     if (startMask == 18u && cell != targetCell) {
         float firstExit = min(min(tMax.x, min(tMax.y, tMax.z)), maxT);
         if (firstExit > 0.02 && hitSubVoxelCell(cell, startP, rayDir, invDir, stepDir, 0.02, firstExit)) {
@@ -255,7 +365,7 @@ vec3 traceVisibilityToPoint(vec3 worldPosStart, vec3 targetPos, ivec3 targetCell
     if (cell == targetCell) return vec3(1.0);
 
     vec3 transmittance = vec3(1.0);
-    for (int s = 0; s < 40; s++) {
+    for (int s = 0; s < 22; s++) {
         float tCurr;
         if (tMax.x < tMax.y && tMax.x < tMax.z) {
             tCurr = tMax.x; tMax.x += invDir.x; cell.x += stepDir.x;
@@ -266,7 +376,7 @@ vec3 traceVisibilityToPoint(vec3 worldPosStart, vec3 targetPos, ivec3 targetCell
         }
         if (tCurr >= maxT || cell == targetCell) break;
 
-        uint mask = texelFetch(uVoxelMask, cell & 63, 0).r & 0x7Fu;
+        uint mask = texelFetch(uVoxelMask, cell & VOXEL_MASK_DIM, 0).r & 0x7Fu;
         if (mask == 1u) return vec3(0.0);
         if (mask == 18u) {
             float tExit = min(min(tMax.x, min(tMax.y, tMax.z)), maxT);
@@ -300,7 +410,7 @@ float evalTargetPdf(
     float u2 = u * u;
     float win = max(0.0, 1.0 - u2 * u2);
     win *= win;
-    float atten = win / (1.0 + distSq * 0.85);
+    float atten = win / (1.35 + distSq * 0.58);
     vec3 radiance = ci.rgb * (ci.w * atten);
 
     // Underwater point-light upward transmission through the water surface (Beer-Lambert + backlit refraction)
@@ -312,26 +422,26 @@ float evalTargetPdf(
         return luminance(uwContrib);
     }
 
-    float nearWrap = 0.78 * (1.0 - smoothstep(0.65, 2.20, dist));
+    float nearWrap = 0.20 * (1.0 - smoothstep(0.35, 1.35, dist));
     float NdotL = clamp((rawNdotL + nearWrap) / (1.0 + nearWrap), 0.0, 1.0);
     if (NdotL <= 0.001) return 0.0;
 
     vec3 H = normalize(L + worldViewDir);
     float NdotH = max(dot(worldN, H), 0.0);
     float VdotH = max(dot(worldViewDir, H), 0.0);
-    float areaRough = clamp(roughness + 0.16 / max(dist, 0.35), roughness, 0.98);
+    float areaRough = clamp(roughness + 0.14 / max(dist, 0.35), roughness, 0.96);
     float D = plD_GGX(NdotH, areaRough);
     float G = plG_Smith(NdotV, NdotL, areaRough);
     vec3 F = plF_Schlick(VdotH, F0);
-    vec3 spec = min((D * G * F) / max(4.0 * NdotV * NdotL, 0.001), isWater ? vec3(3.5) : vec3(1.4));
+    vec3 spec = min((D * G * F) / max(4.0 * NdotV * NdotL, 0.001), isWater ? vec3(3.5) : vec3(0.85));
 
     vec3 contrib;
     if (isWater) {
         contrib = (pureAlbedo * 0.10 + spec * 0.85) * radiance * NdotL;
     } else {
         vec3 kD = vec3(1.0) - F;
-        float specWeight = isGlass ? 0.75 : max(pbrBrightMask * 0.70, rainWet * 0.80);
-        contrib = (pureAlbedo * kD * (1.0 / PI) * 2.2 + spec * specWeight) * radiance * NdotL;
+        float specWeight = isGlass ? 0.75 : mix(0.12, 0.80, rainWet);
+        contrib = (pureAlbedo * kD * (1.0 / PI) * 2.55 + spec * specWeight) * radiance * NdotL;
     }
     return luminance(contrib);
 }
@@ -346,16 +456,60 @@ vec3 sampleCosineHemisphere(vec3 N, float u1, float u2) {
     return normalize(T * (r * cos(phi)) + B * (r * sin(phi)) + N * z);
 }
 
+bool isVoxelSolid(ivec3 c) {
+    return (texelFetch(uVoxelMask, c & VOXEL_MASK_DIM, 0).r & 0x7Fu) == 1u;
+}
+
 vec3 sampleLpvAtPos(vec3 sampleWorldPos, vec3 evalDir) {
-    vec3 absRel = abs(sampleWorldPos - cameraPosition);
-    float maxAxis = max(absRel.x, max(absRel.y, absRel.z));
-    float lpvFade = 1.0 - smoothstep(23.0, 30.0, maxAxis);
+    vec3 rel = sampleWorldPos - cameraPosition;
+    float fadeXZ = 1.0 - smoothstep(54.0, 62.0, length(rel.xz));
+    float fadeY  = 1.0 - smoothstep(26.0, 31.0, abs(rel.y));
+    float lpvFade = fadeXZ * fadeY;
     if (lpvFade <= 0.005) return vec3(0.0);
 
-    vec3 lpvUV = fract(sampleWorldPos / 64.0);
-    vec4 shR = textureLod(uLpvShR, lpvUV, 0.0);
-    vec4 shG = textureLod(uLpvShG, lpvUV, 0.0);
-    vec4 shB = textureLod(uLpvShB, lpvUV, 0.0);
+    ivec3 centerCell = ivec3(floor(sampleWorldPos));
+    if (isVoxelSolid(centerCell)) return vec3(0.0);
+
+    vec3 fPos = sampleWorldPos - 0.5;
+    ivec3 baseCell = ivec3(floor(fPos));
+    vec3 f = fract(fPos);
+
+    vec4 shR = vec4(0.0), shG = vec4(0.0), shB = vec4(0.0);
+    float wSum = 0.0;
+
+    for (int dz = 0; dz <= 1; dz++) {
+        float wz = (dz == 0) ? (1.0 - f.z) : f.z;
+        for (int dy = 0; dy <= 1; dy++) {
+            float wy = (dy == 0) ? (1.0 - f.y) : f.y;
+            for (int dx = 0; dx <= 1; dx++) {
+                float wx = (dx == 0) ? (1.0 - f.x) : f.x;
+                float w = wx * wy * wz;
+                if (w < 1e-4) continue;
+                ivec3 c = baseCell + ivec3(dx, dy, dz);
+                if (isVoxelSolid(c)) continue;
+
+                ivec3 d = c - centerCell;
+                int manhattan = abs(d.x) + abs(d.y) + abs(d.z);
+                if (manhattan >= 2) {
+                    bool pathOpen = false;
+                    if (d.x != 0 && !isVoxelSolid(centerCell + ivec3(d.x, 0, 0))) pathOpen = true;
+                    if (!pathOpen && d.y != 0 && !isVoxelSolid(centerCell + ivec3(0, d.y, 0))) pathOpen = true;
+                    if (!pathOpen && d.z != 0 && !isVoxelSolid(centerCell + ivec3(0, 0, d.z))) pathOpen = true;
+                    if (!pathOpen) continue;
+                }
+
+                ivec3 tc = c & VOXEL_MASK_DIM;
+                shR += texelFetch(uLpvShR, tc, 0) * w;
+                shG += texelFetch(uLpvShG, tc, 0) * w;
+                shB += texelFetch(uLpvShB, tc, 0) * w;
+                wSum += w;
+            }
+        }
+    }
+    if (wSum <= 1e-4) return vec3(0.0);
+    float invW = 1.0 / wSum;
+    shR *= invW; shG *= invW; shB *= invW;
+
     if (any(isnan(shR)) || any(isinf(shR))) shR = vec4(0.0);
     if (any(isnan(shG)) || any(isinf(shG))) shG = vec4(0.0);
     if (any(isnan(shB)) || any(isinf(shB))) shB = vec4(0.0);
@@ -370,23 +524,23 @@ vec3 sampleLpvAtPos(vec3 sampleWorldPos, vec3 evalDir) {
 vec3 sampleLpvFallback(vec3 worldPos, vec3 worldRel, vec3 worldN) {
     vec3 airPos = worldPos + worldN * 0.52;
     ivec3 airCell = ivec3(floor(airPos));
-    if ((texelFetch(uVoxelMask, airCell & 63, 0).r & 0x7Fu) == 1u) {
+    if ((texelFetch(uVoxelMask, airCell & VOXEL_MASK_DIM, 0).r & 0x7Fu) == 1u) {
         airPos = worldPos + worldN * 0.16;
         airCell = ivec3(floor(airPos));
     }
-    if ((texelFetch(uVoxelMask, airCell & 63, 0).r & 0x7Fu) == 1u) return vec3(0.0);
+    if ((texelFetch(uVoxelMask, airCell & VOXEL_MASK_DIM, 0).r & 0x7Fu) == 1u) return vec3(0.0);
     return sampleLpvAtPos(airPos, worldN);
 }
 
-// Screen-space 1-bounce GI ray with 2-step binary refinement and backface rejection
-bool traceScreenSpaceGiBounce(vec3 startWorldRel, vec3 bounceDirWorld, float jitter, ivec2 outSize, out vec3 hitWorldRel, out vec3 hitRadiance) {
+// Screen-space 1-bounce GI ray with 2-step binary refinement, glass pass-through & deferred sunlight reconstruction
+bool traceScreenSpaceGiBounce(vec3 startWorldRel, vec3 bounceDirWorld, float jitter, ivec2 gbufSize, out vec3 hitWorldRel, out vec3 hitRadiance) {
     vec3 startVS = (gbufferModelView * vec4(startWorldRel, 1.0)).xyz;
     vec3 dirVS = normalize((gbufferModelView * vec4(bounceDirWorld, 0.0)).xyz);
 
     float prevT = 0.0;
     float t = 0.35 + jitter * 0.40;
     float stepScale = 1.38;
-    vec2 fSize = vec2(outSize);
+    vec2 fSize = vec2(gbufSize);
 
     for (int i = 0; i < 14; i++) {
         vec3 sampleVS = startVS + dirVS * t;
@@ -426,8 +580,17 @@ bool traceScreenSpaceGiBounce(vec3 startWorldRel, vec3 bounceDirWorld, float jit
                     }
                 }
 
-                ivec2 hitPx = clamp(ivec2(bestUV * fSize), ivec2(0), outSize - ivec2(1));
-                vec3 hitN = octDecode(texelFetch(colortex1, hitPx, 0).rg);
+                ivec2 hitPx = clamp(ivec2(bestUV * fSize), ivec2(0), gbufSize - ivec2(1));
+                vec4 hitC1 = texelFetch(colortex1, hitPx, 0);
+                int hitMat = int(hitC1.z * 255.0 + 0.5);
+                // Pass straight through glass windows so indoor GI rays see sunlit outdoors & sky!
+                if (isMatTranslucentNonWater(hitMat)) {
+                    prevT = t;
+                    t *= stepScale;
+                    if (t > 56.0) break;
+                    continue;
+                }
+                vec3 hitN = octDecode(hitC1.rg);
                 // Reject backface hits on thin foreground pillars/walls to avoid false GI halos
                 if (dot(hitN, bounceDirWorld) > 0.35) {
                     prevT = t;
@@ -438,9 +601,27 @@ bool traceScreenSpaceGiBounce(vec3 startWorldRel, vec3 bounceDirWorld, float jit
 
                 vec3 hitVS = ScreenToView(bestUV, bestDepth);
                 hitWorldRel = (gbufferModelViewInverse * vec4(hitVS, 1.0)).xyz;
-                vec3 litHit = texelFetch(colortex0, hitPx, 0).rgb;
+                vec4 hitC0 = texelFetch(colortex0, hitPx, 0);
+                vec3 litHit = max(hitC0.rgb, vec3(0.0));
+                // Reconstruct deferred direct sunlight on hit terrain so sunlit indoor floors & outdoor walls bounce real GI!
+                if (hitC0.a < -0.5) {
+                    float hitPcss = clamp(-hitC0.a - 1.0, 0.0, 1.0);
+                    if (hitPcss > 0.01) {
+                        vec3 wSunDir = normalize((gbufferModelViewInverse * vec4(sunPosition, 0.0)).xyz);
+                        vec3 wLightDir = (wSunDir.y >= 0.0) ? wSunDir : -wSunDir;
+                        float hitNdotL = max(dot(hitN, wLightDir), 0.0);
+                        if (hitNdotL > 0.001) {
+                            vec3 sColTmp, sunColTmp;
+                            float dFacTmp, sIntTmp;
+                            computeUnifiedLighting(wSunDir, sColTmp, sunColTmp, dFacTmp, sIntTmp);
+                            vec3 hitAlb = clamp(texelFetch(colortex2, hitPx, 0).rgb, vec3(0.02), vec3(1.0));
+                            vec3 sunL = sunColTmp * (sIntTmp * (3.1 * (1.0 - saturate(rainStrength)) + 0.30));
+                            litHit += hitAlb * sunL * (hitNdotL * hitPcss);
+                        }
+                    }
+                }
                 float l = luminance(litHit);
-                hitRadiance = (l > 2.5) ? (litHit * (2.5 / l)) : max(litHit, vec3(0.0));
+                hitRadiance = (l > 3.0) ? (litHit * (3.0 / l)) : litHit;
                 return true;
             }
         }
@@ -461,7 +642,7 @@ void traceVoxelGiBounce(
 ) {
     vec3 startP = worldPos + worldN * 0.08;
     vec3 absStart = abs(startP - cameraPosition);
-    if (!lpvReady || max(absStart.x, max(absStart.y, absStart.z)) > 29.0) {
+    if (!lpvReady || max(absStart.x, absStart.z) > 60.0 || absStart.y > 29.0) {
         outHitWorldRel = worldRel + bounceDir * 12.0;
         vec3 skyB = sampleSkyLUT(bounceDir) * (smoothstep(0.08, 0.85, skyLight) * 0.18);
         outRad = clamp(skyB, vec3(0.0), vec3(4.0));
@@ -485,20 +666,24 @@ void traceVoxelGiBounce(
 
     vec3 transmittance = vec3(1.0);
     bool hitSolid = false;
+    vec3 hitFaceN = -bounceDir;
 
     for (int s = 0; s < 16; s++) {
         if (tMax.x < tMax.y && tMax.x < tMax.z) {
             tMax.x += invDir.x; cell.x += stepDir.x;
+            hitFaceN = vec3(-float(stepDir.x), 0.0, 0.0);
         } else if (tMax.y < tMax.z) {
             tMax.y += invDir.y; cell.y += stepDir.y;
+            hitFaceN = vec3(0.0, -float(stepDir.y), 0.0);
         } else {
             tMax.z += invDir.z; cell.z += stepDir.z;
+            hitFaceN = vec3(0.0, 0.0, -float(stepDir.z));
         }
 
         vec3 cellRel = (vec3(cell) + 0.5) - cameraPosition;
-        if (max(abs(cellRel.x), max(abs(cellRel.y), abs(cellRel.z))) > 30.0) break;
+        if (max(abs(cellRel.x), abs(cellRel.z)) > 61.0 || abs(cellRel.y) > 30.0) break;
 
-        uint mask = texelFetch(uVoxelMask, cell & 63, 0).r & 0x7Fu;
+        uint mask = texelFetch(uVoxelMask, cell & VOXEL_MASK_DIM, 0).r & 0x7Fu;
         if (mask == 1u) {
             hitSolid = true;
             break;
@@ -509,15 +694,23 @@ void traceVoxelGiBounce(
     }
 
     if (hitSolid) {
-        outHitWorldRel = (vec3(cell) + 0.5) - cameraPosition;
+        vec3 hitSurfaceWorld = vec3(cell) + 0.5 + hitFaceN * 0.48;
+        outHitWorldRel = hitSurfaceWorld - cameraPosition;
         vec3 hitAirWorld = vec3(prevAirCell) + 0.5;
-        vec3 lpvHit = sampleLpvAtPos(hitAirWorld, -bounceDir);
+        vec3 lpvHit = sampleLpvAtPos(hitAirWorld, hitFaceN);
         vec3 lpvLocal = sampleLpvFallback(worldPos, worldRel, worldN);
-        outRad = clamp(mix(lpvLocal, lpvHit, 0.55) * transmittance * 1.10, vec3(0.0), vec3(4.0));
+        vec3 lpvRad = mix(lpvLocal, lpvHit, 0.55) * 1.10;
+
+        // Query World-Space Radiance Cache (SHARC) at off-screen solid hit for crisp multi-bounce GI!
+        float sharcConf;
+        vec3 sharcRad = sharcQuery(hitSurfaceWorld, hitFaceN, sharcConf);
+        vec3 combinedHitRad = mix(lpvRad, max(sharcRad, lpvRad * 0.45), smoothstep(0.05, 0.55, sharcConf));
+        outRad = clamp(combinedHitRad * transmittance, vec3(0.0), vec3(5.0));
     } else {
         outHitWorldRel = worldRel + bounceDir * 16.0;
         vec3 lpvBounce = sampleLpvFallback(worldPos, worldRel, worldN);
-        vec3 skyBounce = sampleSkyLUT(bounceDir) * transmittance * (smoothstep(0.06, 0.85, skyLight) * 0.20);
+        // Ray physically escaped through air or glass window to the open sky -> transmit full sky portal GI!
+        vec3 skyBounce = sampleSkyLUT(bounceDir) * transmittance * (smoothstep(0.02, 0.28, skyLight) * 0.58);
         outRad = clamp(lpvBounce * 0.90 + skyBounce, vec3(0.0), vec3(4.0));
     }
 }
@@ -534,8 +727,10 @@ void main() {
     int ddaTaps = clamp(entityMeta.z, 1, 8);
 
     bool inBounds = (gid.x < outSize.x && gid.y < outSize.y);
-    vec2 uv = (vec2(gid) + 0.5) / vec2(max(outSize, ivec2(1)));
-    float rawDepth = inBounds ? textureLod(depthtex0, uv, 0.0).r : 0.0;
+    ivec2 gbufSize = max(textureSize(colortex1, 0), ivec2(1));
+    ivec2 gbufPx = clamp((gid * gbufSize) / max(outSize, ivec2(1)), ivec2(0), gbufSize - ivec2(1));
+    vec2 uv = (vec2(gbufPx) + 0.5) / vec2(gbufSize);
+    float rawDepth = inBounds ? texelFetch(depthtex0, gbufPx, 0).r : 0.0;
     bool isScene = inBounds && isSceneDepth(rawDepth);
     vec2 unjitteredUV = clamp(uv - taaJitter * 0.5, vec2(0.001), vec2(0.999));
     vec3 viewPos = isScene ? ScreenToView(unjitteredUV, rawDepth) : vec3(0.0);
@@ -611,7 +806,7 @@ void main() {
         return;
     }
 
-    vec4 c1 = texelFetch(colortex1, gid, 0);
+    vec4 c1 = texelFetch(colortex1, gbufPx, 0);
     int blockId = int(c1.z * 255.0 + 0.5);
     bool isWater = isMatWater(blockId);
     bool isGlass = isMatTranslucentNonWater(blockId);
@@ -621,15 +816,12 @@ void main() {
     vec3 worldPos = worldRel + cameraPosition;
     vec3 worldViewDir = normalize(-worldRel);
 
-    vec4 c2 = texelFetch(colortex2, gid, 0);
+    vec4 c2 = texelFetch(colortex2, gbufPx, 0);
     vec3 pureAlbedo = isWater ? vec3(0.04, 0.14, 0.13) : ((c2.a > 0.5) ? clamp(c2.rgb, vec3(0.02), vec3(1.0)) : vec3(0.50));
     float rainWet = isWater ? 0.0 : (saturate(rainStrength) * smoothstep(0.50, 0.90, skyLight) * clamp(worldN.y * 0.7 + 0.3, 0.0, 1.0));
-    float peakAlb = max(pureAlbedo.r, max(pureAlbedo.g, pureAlbedo.b));
-    float albLum = luminance(pureAlbedo);
-    float pbrBrightMask = isWater ? 0.0 : smoothstep(0.38, 0.78, max(albLum, peakAlb * 0.92));
-    float roughness = isWater ? 0.12 : (isGlass ? 0.08 : mix(mix(0.94, 0.18, pbrBrightMask), 0.14, rainWet));
-    vec3 highlightF0 = mix(vec3(0.04), mix(vec3(0.14), pureAlbedo * 0.65 + vec3(0.18), 0.65), pbrBrightMask);
-    vec3 F0 = isWater ? vec3(0.02) : (isGlass ? vec3(0.06) : mix(highlightF0, vec3(0.06), rainWet));
+    float pbrBrightMask = 0.0;
+    float roughness = isWater ? 0.12 : (isGlass ? 0.08 : mix(0.74, 0.14, rainWet));
+    vec3 F0 = isWater ? vec3(0.02) : (isGlass ? vec3(0.06) : mix(vec3(0.04), vec3(0.06), rainWet));
     float NdotV = max(dot(worldN, worldViewDir), 0.001);
 
     imageStore(uCurGeo, gid, vec4(c1.rg, linZ, skyLight));
@@ -741,7 +933,7 @@ void main() {
             vec2 prevUV = unpackUV(prevRes.w, storedHash);
             uint curHash = hashLightCell(ivec3(floor(lights[prevLightIdx].posAndRadius.xyz + cameraPosition)));
             if (curHash == storedHash) {
-                float maxHistM = mix(16.0, 8.0, smoothstep(1.0, 8.0, motionPx));
+                float maxHistM = mix(24.0, 8.0, smoothstep(1.0, 8.0, motionPx));
                 float clampedPrevM = min(prevM, maxHistM);
                 float prevPHat = evalTargetPdf(
                     prevLightIdx, prevUV, worldRel, worldPos, worldN, worldViewDir,
@@ -784,7 +976,7 @@ void main() {
     }
 
     float finalW = (finalLightIdx >= 0 && finalPHat > 1e-6 && combM > 0.0)
-        ? clamp(combWSum / (finalPHat * combM), 0.0, 10.0)
+        ? clamp(combWSum / (finalPHat * combM), 0.0, 6.0)
         : 0.0;
     uint outHash = 0u;
     if (finalW <= 0.0) {
@@ -806,7 +998,7 @@ void main() {
         vec3 bounceDir = sampleCosineHemisphere(worldN, u1, u2);
 
         vec3 hitPos, hitRad;
-        bool hitSS = traceScreenSpaceGiBounce(worldRel + worldN * 0.10, bounceDir, rand01(rng), outSize, hitPos, hitRad);
+        bool hitSS = traceScreenSpaceGiBounce(worldRel + worldN * 0.10, bounceDir, rand01(rng), gbufSize, hitPos, hitRad);
         if (!hitSS) {
             traceVoxelGiBounce(worldPos, worldRel, bounceDir, worldN, skyLight, lpvReady, hitPos, hitRad);
         }
@@ -819,6 +1011,8 @@ void main() {
         }
     }
     vec3 giRad = giRadSum * (1.0 / float(giRays));
+    // Soft firefly compression on raw 1-2 spp Monte Carlo GI spikes before temporal accumulation
+    giRad = giRad / (1.0 + luminance(giRad) * 0.35);
     float giHitDist = clamp(length(bestGiPos - worldRel), 0.25, 64.0);
 
     vec3 smoothGiIrr = giRad;
@@ -827,15 +1021,55 @@ void main() {
     if (prevMatch) {
         vec4 prevGiR = texelFetch(uPrevGiRad, prevPx, 0);
         if (!any(isnan(prevGiR.rgb)) && !any(isinf(prevGiR.rgb))) {
-            float prevM = clamp(prevGiR.a, 0.0, 10.0);
+            float prevM = clamp(prevGiR.a, 0.0, 20.0);
             float motionAlpha = smoothstep(0.5, 4.5, motionPx);
-            float alpha = clamp(max(1.0 / (prevM + 1.0), max(0.14, motionAlpha * 0.65)), 0.14, 0.85);
+            float alpha = clamp(max(1.0 / (prevM + 1.0), max(0.06, motionAlpha * 0.75)), 0.06, 0.85);
             smoothGiIrr = mix(prevGiR.rgb, giRad, alpha);
-            giM = min(prevM + 1.0, 10.0);
+            giM = min(prevM + 1.0, 20.0);
         }
     }
 
     if (any(isnan(smoothGiIrr)) || any(isinf(smoothGiIrr))) smoothGiIrr = vec3(0.0);
     imageStore(uCurGiPos, gid, vec4(bestGiPos, giHitDist));
     imageStore(uCurGiRad, gid, vec4(clamp(smoothGiIrr, vec3(0.0), vec3(6.0)), giM));
+
+    // ==================== Stage C: World-Space Radiance Cache (SHARC) Multi-Bounce Update ====================
+    // Strided 1-in-4 pixels per frame (rotates full screen every 4 frames, minimal atomic contention!)
+    if (!isWater && !isGlass && (((gid.x ^ gid.y) & 1) == 0) && ((gid.x & 1) == (frameCounter & 1))) {
+        vec4 curC0 = texelFetch(colortex0, gbufPx, 0);
+        vec3 cachedRad = max(curC0.rgb, vec3(0.0));
+        if (curC0.a < -0.5) {
+            float curPcss = clamp(-curC0.a - 1.0, 0.0, 1.0);
+            if (curPcss > 0.01) {
+                vec3 wSunDir = normalize((gbufferModelViewInverse * vec4(sunPosition, 0.0)).xyz);
+                vec3 wLightDir = (wSunDir.y >= 0.0) ? wSunDir : -wSunDir;
+                float cNdotL = max(dot(worldN, wLightDir), 0.0);
+                if (cNdotL > 0.001) {
+                    vec3 sColTmp, sunColTmp;
+                    float dFacTmp, sIntTmp;
+                    computeUnifiedLighting(wSunDir, sColTmp, sunColTmp, dFacTmp, sIntTmp);
+                    vec3 sunL = sunColTmp * (sIntTmp * (3.1 * (1.0 - saturate(rainStrength)) + 0.30));
+                    cachedRad += pureAlbedo * sunL * (cNdotL * curPcss);
+                }
+            }
+        }
+        // Include resolved multi-bounce GI + local colored point light so SHARC converges toward infinite-bounce GI!
+        vec3 directPt = vec3(0.0);
+        if (finalLightIdx >= 0 && finalLightIdx < totalLights && finalW > 0.0) {
+            vec4 prS = lights[finalLightIdx].posAndRadius;
+            vec4 ciS = lights[finalLightIdx].colorAndIntensity;
+            vec3 toLS = prS.xyz - worldRel;
+            float dSqS = dot(toLS, toLS);
+            float radS = max(prS.w, 0.5);
+            if (dSqS < radS * radS) {
+                float dS = sqrt(max(dSqS, 1e-4));
+                float uS = dS / radS;
+                float wS = max(0.0, 1.0 - uS * uS * uS * uS);
+                float nlS = max(dot(worldN, toLS / dS), 0.0);
+                directPt = ciS.rgb * (ciS.w * (wS * wS) / (1.35 + dSqS * 0.58) * nlS * min(finalW, 3.5) * 0.80);
+            }
+        }
+        cachedRad += pureAlbedo * (smoothGiIrr * 0.85 + directPt);
+        sharcAccumulate(worldPos, worldN, cachedRad);
+    }
 }

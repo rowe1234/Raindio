@@ -17,8 +17,10 @@ import com.raindio.vulkan.RaindioCompositePipelines;
 import com.mojang.blaze3d.vertex.PoseStack;
 import com.raindio.vulkan.RaindioEntityGBufferRenderer;
 import com.raindio.vulkan.RaindioEntityShadowRenderer;
+import com.raindio.vulkan.RaindioFroxelManager;
 import com.raindio.vulkan.RaindioHandRenderer;
 import com.raindio.vulkan.RaindioLpvManager;
+import com.raindio.vulkan.RaindioMetalFxManager;
 import com.raindio.vulkan.RaindioMetalRtManager;
 import com.raindio.vulkan.RaindioNoiseTexture;
 import com.raindio.vulkan.RaindioPointLightManager;
@@ -59,6 +61,8 @@ public final class RaindioFrameController {
     private final RaindioLpvManager lpvManager = new RaindioLpvManager();
     private final RaindioMetalRtManager metalRtManager = new RaindioMetalRtManager();
     private final RaindioPointLightManager pointLightManager = new RaindioPointLightManager();
+    private final RaindioFroxelManager froxelManager = new RaindioFroxelManager();
+    private final RaindioMetalFxManager metalFxManager = new RaindioMetalFxManager();
     private final RaindioRtReflectionManager rtReflectionManager = new RaindioRtReflectionManager();
     private final RaindioAutoExposure autoExposure = new RaindioAutoExposure();
 
@@ -133,12 +137,18 @@ public final class RaindioFrameController {
             if (!attachments.isInitialized()) return;
 
             noiseTexture.ensureInitialized(encoder);
-            boolean taauActive = (config.effectiveUpscaleMode() == RaindioConfig.UPSCALE_TAAU);
+            int effUpscale = config.effectiveUpscaleMode();
+            boolean taauActive = (effUpscale == RaindioConfig.UPSCALE_TAAU || effUpscale == RaindioConfig.UPSCALE_METALFX);
+            boolean jitterEnabled = config.taaEnabled || (effUpscale == RaindioConfig.UPSCALE_METALFX);
             uniforms.updateFrameUniforms(
                     encoder, cameraState, attachments.width(), attachments.height(),
-                    config.shadowResolution, config.taaEnabled, config.renderScale, taauActive
+                    config.shadowResolution, jitterEnabled, config.renderScale, taauActive
             );
             attachments.clearPerFrameBuffers(encoder);
+            // Launch Metal Hardware RT at frame start only when explicitly enabled in config
+            if (config.metalHardwareRt) {
+                rtReflectionManager.beginFrameMetalRt(metalRtManager);
+            }
         } catch (Throwable t) {
             handleRuntimeFault("onLevelRenderBegin", t);
         }
@@ -176,8 +186,12 @@ public final class RaindioFrameController {
             );
             pointLightManager.updateLights(cameraState, config);
             lpvManager.updateVoxels(cameraState, config);
-            metalRtManager.updateSections(cameraState, lpvManager);
-            lpvManager.setSkipFarSoftwareVoxels(metalRtManager.isHardwareRtActive());
+            if (config.metalHardwareRt) {
+                metalRtManager.updateSections(cameraState, lpvManager);
+                lpvManager.setSkipFarSoftwareVoxels(metalRtManager.isWarmupComplete());
+            } else {
+                lpvManager.setSkipFarSoftwareVoxels(false);
+            }
 
             // 1. Render shadow map, opaque terrain + entity G-Buffer, depthtex1 snapshot, translucent tint, and water G-Buffer
             boolean renderedChunks = chunkPipelines.renderShadowAndGBuffers(
@@ -203,8 +217,10 @@ public final class RaindioFrameController {
                     noiseTexture,
                     lpvManager,
                     pointLightManager,
+                    froxelManager,
                     rtReflectionManager,
                     metalRtManager,
+                    metalFxManager,
                     autoExposure,
                     config,
                     mainColorView,
@@ -300,6 +316,8 @@ public final class RaindioFrameController {
 
     public void onClose() {
         autoExposure.close();
+        froxelManager.close();
+        metalFxManager.close();
         rtReflectionManager.close();
         metalRtManager.close();
         pointLightManager.close();

@@ -1,0 +1,82 @@
+#version 450
+
+// ============================================================================
+// Raindio Native Vulkan Compute — World-Space Radiance Cache (SHARC-Style) Resolve Pass
+//   - 262,144-entry GPU Spatial Hash Grid (48 bytes/slot = 12 MB VRAM)
+//   - Resolves atomic fixed-point RGB accumulations from restir_di_gi_temporal.comp
+//   - Temporal EMA smoothing + adaptive confidence + 96-frame LRU stale cell eviction
+//   - Enables true multi-bounce (infinite-bounce) off-screen World-Space GI!
+// ============================================================================
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+#include "common/raindio_uniforms.glsl"
+
+const uint SHARC_CAPACITY = 262144u;
+const uint SHARC_MAX_AGE  = 96u;
+
+struct SharcEntry {
+    uint keyLo;
+    uint keyHi;
+    uint lastFrame;
+    uint pad0;
+    uint accumR;
+    uint accumG;
+    uint accumB;
+    uint accumCount;
+    vec4 resolvedRad; // .rgb = temporally smoothed HDR radiance, .a = confidence [0..1]
+};
+
+layout(set = 0, binding = 1, std430) buffer SharcCacheBuf {
+    SharcEntry entries[];
+} uSharc;
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= SHARC_CAPACITY) return;
+
+    uint kLo = uSharc.entries[idx].keyLo;
+    if (kLo == 0u) return;
+
+    uint curFrame = uint(max(frameCounter, 1));
+    uint count = uSharc.entries[idx].accumCount;
+
+    if (count > 0u) {
+        float invScale = 1.0 / (256.0 * float(count));
+        vec3 newRad = vec3(
+            float(uSharc.entries[idx].accumR) * invScale,
+            float(uSharc.entries[idx].accumG) * invScale,
+            float(uSharc.entries[idx].accumB) * invScale
+        );
+        newRad = clamp(newRad, vec3(0.0), vec3(12.0));
+
+        vec4 prev = uSharc.entries[idx].resolvedRad;
+        float prevConf = clamp(prev.a, 0.0, 1.0);
+        // Fast ramp-up on newly discovered cells, smooth temporal stability once converged
+        float alpha = mix(0.55, 0.14, prevConf);
+        vec3 blended = (prevConf > 0.001) ? mix(max(prev.rgb, vec3(0.0)), newRad, alpha) : newRad;
+        float nextConf = min(1.0, prevConf + 0.12 * min(float(count), 4.0));
+
+        if (any(isnan(blended)) || any(isinf(blended))) {
+            blended = vec3(0.0);
+            nextConf = 0.0;
+        }
+
+        uSharc.entries[idx].resolvedRad = vec4(blended, nextConf);
+        uSharc.entries[idx].lastFrame = curFrame;
+        uSharc.entries[idx].accumR = 0u;
+        uSharc.entries[idx].accumG = 0u;
+        uSharc.entries[idx].accumB = 0u;
+        uSharc.entries[idx].accumCount = 0u;
+    } else {
+        uint lastF = uSharc.entries[idx].lastFrame;
+        uint age = (curFrame >= lastF) ? (curFrame - lastF) : 0u;
+        if (age > SHARC_MAX_AGE) {
+            // Evict stale world-space cache cell so hash table never saturates when flying across chunks
+            uSharc.entries[idx].keyLo = 0u;
+            uSharc.entries[idx].keyHi = 0u;
+            uSharc.entries[idx].lastFrame = 0u;
+            uSharc.entries[idx].resolvedRad = vec4(0.0);
+        }
+    }
+}

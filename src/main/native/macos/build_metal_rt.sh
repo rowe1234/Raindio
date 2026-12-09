@@ -12,6 +12,7 @@ clang++ -std=c++17 -O3 -fobjc-arc -ObjC++ -arch arm64 -mmacosx-version-min=14.0 
     -I"$JDK_HOME/include" \
     -I"$JDK_HOME/include/darwin" \
     -framework Metal \
+    -framework MetalFX \
     -framework Foundation \
     "$SCRIPT_DIR/raindio_metal_rt.mm" \
     -o "$OUT_DIR/libraindio_metal_rt.dylib"

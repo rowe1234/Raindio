@@ -20,8 +20,11 @@ import java.io.InputStream;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.LongBuffer;
+import java.util.Arrays;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.texture.TextureAtlas;
+import org.joml.Matrix4f;
+import org.joml.Vector3f;
 import org.lwjgl.PointerBuffer;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.MemoryUtil;
@@ -31,6 +34,7 @@ import org.lwjgl.util.vma.VmaAllocationInfo;
 import org.lwjgl.vulkan.VK12;
 import org.lwjgl.vulkan.VkBufferCreateInfo;
 import org.lwjgl.vulkan.VkBufferImageCopy;
+import org.lwjgl.vulkan.VkBufferMemoryBarrier;
 import org.lwjgl.vulkan.VkClearColorValue;
 import org.lwjgl.vulkan.VkCommandBuffer;
 import org.lwjgl.vulkan.VkComputePipelineCreateInfo;
@@ -49,6 +53,7 @@ import org.lwjgl.vulkan.VkImageSubresourceRange;
 import org.lwjgl.vulkan.VkImageViewCreateInfo;
 import org.lwjgl.vulkan.VkPipelineLayoutCreateInfo;
 import org.lwjgl.vulkan.VkPipelineShaderStageCreateInfo;
+import org.lwjgl.vulkan.VkPushConstantRange;
 import org.lwjgl.vulkan.VkShaderModuleCreateInfo;
 import org.lwjgl.vulkan.VkWriteDescriptorSet;
 
@@ -96,11 +101,74 @@ public final class RaindioRtReflectionManager implements AutoCloseable {
     private int hwRayBufferBytes = 0;
     private int hwHitBufferBytes = 0;
 
+    // Exact per-slot camera pose history & completion sentinels so asynchronous Metal HW RT runs at 1-frame latency!
+    private final Matrix4f[] slotViewProj = new Matrix4f[] { new Matrix4f(), new Matrix4f(), new Matrix4f(), new Matrix4f() };
+    private final Vector3f[] slotCamPos = new Vector3f[] { new Vector3f(), new Vector3f(), new Vector3f(), new Vector3f() };
+    private final boolean[] slotPoseValid = new boolean[RING_SIZE];
+    private final int[] slotSeq = new int[RING_SIZE];
+    private int nextFrameSeq = 1;
+    private int lastKickedSlot = -1;
+    private boolean metalKickedThisFrame = false;
+    private boolean metalDryIdleThisFrame = false;
+    private int lastHitTag = -1;
+
     private boolean initialized = false;
     private boolean unavailable = false;
 
     public boolean isAvailable() {
         return !unavailable;
+    }
+
+    /**
+     * Kicks Metal Hardware RT asynchronously at the VERY START of the frame (onLevelRenderBegin),
+     * overlapping 100% with Minecraft's CPU/Vulkan chunk, shadow & G-Buffer rendering for 1-frame latency!
+     */
+    public void beginFrameMetalRt(RaindioMetalRtManager metalRt) {
+        metalKickedThisFrame = false;
+        metalDryIdleThisFrame = false;
+        if (!initialized || unavailable || metalRt == null || !metalRt.isReady()
+                || hwWidth <= 0 || hwHeight <= 0 || hwRayBufferBytes <= 0 || framesDispatched < 1) {
+            return;
+        }
+
+        int pickSlot = -1;
+        // Prefer k-1 (1 frame ago) if Vulkan already completed writing its ray buffer + sentinel!
+        for (int age = 1; age <= 2; age++) {
+            if (framesDispatched < age) continue;
+            int cand = (ringIndex + RING_SIZE - age) % RING_SIZE;
+            if (!slotPoseValid[cand] || slotSeq[cand] == 0 || cand == lastKickedSlot) continue;
+            long addr = hwRayMappedPtrs[cand];
+            if (addr == 0L) continue;
+            Vma.vmaInvalidateAllocation(vmaAllocator, hwRayAllocs[cand], hwRayBufferBytes, 4);
+            int doneSeq = MemoryUtil.memGetInt(addr + hwRayBufferBytes);
+            if (doneSeq == slotSeq[cand]) {
+                pickSlot = cand;
+                break;
+            }
+        }
+
+        // Safe fallback to k-2 if driver held sentinel visibility back slightly
+        if (pickSlot < 0 && framesDispatched >= 2) {
+            int cand2 = (ringIndex + RING_SIZE - 2) % RING_SIZE;
+            if (slotPoseValid[cand2] && cand2 != lastKickedSlot && hwRayMappedPtrs[cand2] != 0L) {
+                pickSlot = cand2;
+            }
+        }
+
+        if (pickSlot >= 0) {
+            long rayAddr = hwRayMappedPtrs[pickSlot];
+            Vma.vmaInvalidateAllocation(vmaAllocator, hwRayAllocs[pickSlot], 0, hwRayBufferBytes);
+            ByteBuffer rayBuf = MemoryUtil.memByteBuffer(rayAddr, hwRayBufferBytes).order(ByteOrder.nativeOrder());
+            int kickStatus = metalRt.kickReflectionRaysAsync(hwWidth * hwHeight, rayBuf, pickSlot);
+            if (kickStatus == 0) {
+                lastKickedSlot = pickSlot;
+                metalKickedThisFrame = true;
+            } else if (kickStatus == -2) {
+                lastKickedSlot = pickSlot;
+                metalKickedThisFrame = true;
+                metalDryIdleThisFrame = true;
+            }
+        }
     }
 
     public boolean dispatch(
@@ -182,21 +250,35 @@ public final class RaindioRtReflectionManager implements AutoCloseable {
                 clearAndInitImage(cmd, stack, outImage);
                 clearAndInitImageZero(cmd, stack, hwHitImage);
                 imageTransitioned = true;
+                lastHitTag = -1;
             }
 
-            // On Apple Silicon M3 / M4 / M5+ (Apple9+ Hardware RT Cores):
-            // Persistently mapped <=480x270 SLC-resident HW RT grid (zero map/unmap, zero stall, 0ms when no water!)
-            if (metalRt != null && metalRt.isReady() && framesDispatched >= 2) {
-                int prevSlot = (slot + RING_SIZE - 2) % RING_SIZE;
-                long rayAddr = hwRayMappedPtrs[prevSlot];
+            // Harvest Metal Hardware RT hits (started at onLevelRenderBegin -> already completed in parallel!)
+            if (metalRt != null && metalRt.isReady() && framesDispatched >= 1) {
                 long hitAddr = hwHitMappedPtrs[slot];
-                if (rayAddr != 0L && hitAddr != 0L) {
+                if (hitAddr != 0L) {
                     int rayCount = hwWidth * hwHeight;
-                    Vma.vmaInvalidateAllocation(vmaAllocator, hwRayAllocs[prevSlot], 0, hwRayBufferBytes);
-                    ByteBuffer rayBuf = MemoryUtil.memByteBuffer(rayAddr, hwRayBufferBytes).order(ByteOrder.nativeOrder());
                     ByteBuffer hitBuf = MemoryUtil.memByteBuffer(hitAddr, hwHitBufferBytes).order(ByteOrder.nativeOrder());
-                    boolean traced = metalRt.traceReflectionRaysAsync(rayCount, rayBuf, hitBuf);
-                    if (traced) {
+                    int harvestedTag = -1;
+
+                    if (metalKickedThisFrame) {
+                        // Strictly non-blocking harvest (0.0ms render-thread stall; kicked 5..15ms ago at onLevelRenderBegin)
+                        harvestedTag = metalRt.harvestReflectionRaysAsync(rayCount, hitBuf, false);
+                        if (metalDryIdleThisFrame && harvestedTag == -1) {
+                            harvestedTag = -2;
+                        }
+                    } else if (framesDispatched >= 2) {
+                        int prevSlot = (slot + RING_SIZE - 2) % RING_SIZE;
+                        long rayAddr = hwRayMappedPtrs[prevSlot];
+                        if (rayAddr != 0L && slotPoseValid[prevSlot] && prevSlot != lastKickedSlot) {
+                            Vma.vmaInvalidateAllocation(vmaAllocator, hwRayAllocs[prevSlot], 0, hwRayBufferBytes);
+                            ByteBuffer rayBuf = MemoryUtil.memByteBuffer(rayAddr, hwRayBufferBytes).order(ByteOrder.nativeOrder());
+                            harvestedTag = metalRt.traceReflectionRaysAsync(rayCount, rayBuf, hitBuf, prevSlot);
+                            lastKickedSlot = prevSlot;
+                        }
+                    }
+
+                    if (harvestedTag >= 0 && harvestedTag < RING_SIZE && slotPoseValid[harvestedTag]) {
                         Vma.vmaFlushAllocation(vmaAllocator, hwHitStagingAllocs[slot], 0, hwHitBufferBytes);
                         transitionImage(cmd, stack, hwHitImage,
                                 VK12.VK_IMAGE_LAYOUT_GENERAL, VK12.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
@@ -216,7 +298,49 @@ public final class RaindioRtReflectionManager implements AutoCloseable {
                                 VK12.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK12.VK_IMAGE_LAYOUT_GENERAL,
                                 VK12.VK_ACCESS_TRANSFER_WRITE_BIT, VK12.VK_ACCESS_SHADER_READ_BIT,
                                 VK12.VK_PIPELINE_STAGE_TRANSFER_BIT, VK12.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+                        lastHitTag = harvestedTag;
+                    } else if (harvestedTag == -2 && lastHitTag != -1) {
+                        clearHwHitImage(cmd, stack, hwHitImage);
+                        lastHitTag = -1;
                     }
+                }
+            } else if (lastHitTag != -1) {
+                clearHwHitImage(cmd, stack, hwHitImage);
+                lastHitTag = -1;
+            }
+            metalKickedThisFrame = false;
+            metalDryIdleThisFrame = false;
+
+            // Pack exact ViewProj & CameraPos for the historical frame sitting in hwHitImage BEFORE overwriting slot!
+            // Pass hwState = -1.0f when Metal HW RT is disabled so GPU skips 7.4MB/frame of SSBO ray buffer writes!
+            boolean hwActive = (metalRt != null && metalRt.isReady());
+            ByteBuffer pcBuf = stack.malloc(80).order(ByteOrder.nativeOrder());
+            float hwState = hwActive ? 0.0f : -1.0f;
+            if (hwActive && lastHitTag >= 0 && lastHitTag < RING_SIZE && slotPoseValid[lastHitTag]) {
+                slotViewProj[lastHitTag].get(0, pcBuf);
+                Vector3f hc = slotCamPos[lastHitTag];
+                pcBuf.putFloat(64, hc.x);
+                pcBuf.putFloat(68, hc.y);
+                pcBuf.putFloat(72, hc.z);
+                hwState = metalRt.isWarmupComplete() ? 2.0f : 1.0f;
+            } else {
+                for (int i = 0; i < 19; i++) pcBuf.putFloat(i * 4, 0.0f);
+            }
+            pcBuf.putFloat(76, hwState);
+            pcBuf.position(0).limit(80);
+
+            int seq = 0;
+            if (hwActive) {
+                // Record exact camera state & reset trailing completion sentinel for hwRayBufs[slot]
+                slotViewProj[slot].set(uniforms.projection()).mul(uniforms.modelView());
+                slotCamPos[slot].set(uniforms.cameraPos());
+                slotPoseValid[slot] = true;
+                seq = nextFrameSeq++;
+                if (nextFrameSeq == 0) nextFrameSeq = 1;
+                slotSeq[slot] = seq;
+                if (hwRayMappedPtrs[slot] != 0L) {
+                    MemoryUtil.memPutInt(hwRayMappedPtrs[slot] + hwRayBufferBytes, 0);
+                    Vma.vmaFlushAllocation(vmaAllocator, hwRayAllocs[slot], hwRayBufferBytes, 4);
                 }
             }
 
@@ -239,7 +363,27 @@ public final class RaindioRtReflectionManager implements AutoCloseable {
             VK12.vkCmdBindPipeline(cmd, VK12.VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
             VK12.vkCmdBindDescriptorSets(cmd, VK12.VK_PIPELINE_BIND_POINT_COMPUTE,
                     pipeLayout, 0, stack.longs(descSets[slot]), null);
+            VK12.vkCmdPushConstants(cmd, pipeLayout, VK12.VK_SHADER_STAGE_COMPUTE_BIT, 0, pcBuf);
             VK12.vkCmdDispatch(cmd, groupsX, groupsY, 1);
+
+            if (hwActive) {
+                // Stamp completion sentinel AFTER compute writes finish so CPU can safely harvest k-1 at next frame start
+                VkBufferMemoryBarrier.Buffer bufBarrier = VkBufferMemoryBarrier.calloc(1, stack);
+                bufBarrier.get(0)
+                        .sType$Default()
+                        .srcAccessMask(VK12.VK_ACCESS_SHADER_WRITE_BIT)
+                        .dstAccessMask(VK12.VK_ACCESS_TRANSFER_WRITE_BIT)
+                        .srcQueueFamilyIndex(VK12.VK_QUEUE_FAMILY_IGNORED)
+                        .dstQueueFamilyIndex(VK12.VK_QUEUE_FAMILY_IGNORED)
+                        .buffer(hwRayBufs[slot])
+                        .offset(hwRayBufferBytes)
+                        .size(4);
+                VK12.vkCmdPipelineBarrier(cmd,
+                        VK12.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                        VK12.VK_PIPELINE_STAGE_TRANSFER_BIT,
+                        0, null, bufBarrier, null);
+                VK12.vkCmdFillBuffer(cmd, hwRayBufs[slot], hwRayBufferBytes, 4, seq);
+            }
 
             transitionImage(cmd, stack, outImage,
                     VK12.VK_IMAGE_LAYOUT_GENERAL, VK12.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
@@ -301,8 +445,16 @@ public final class RaindioRtReflectionManager implements AutoCloseable {
             checkVk(VK12.vkCreateDescriptorSetLayout(vkDevice, layoutInfo, null, pHandle), "vkCreateDescriptorSetLayout(rtRefl)");
             this.descLayout = pHandle.get(0);
 
+            VkPushConstantRange.Buffer pcRanges = VkPushConstantRange.calloc(1, stack);
+            pcRanges.get(0)
+                    .stageFlags(VK12.VK_SHADER_STAGE_COMPUTE_BIT)
+                    .offset(0)
+                    .size(80);
+
             VkPipelineLayoutCreateInfo pLayoutInfo = VkPipelineLayoutCreateInfo.calloc(stack)
-                    .sType$Default().pSetLayouts(stack.longs(descLayout));
+                    .sType$Default()
+                    .pSetLayouts(stack.longs(descLayout))
+                    .pPushConstantRanges(pcRanges);
             checkVk(VK12.vkCreatePipelineLayout(vkDevice, pLayoutInfo, null, pHandle), "vkCreatePipelineLayout(rtRefl)");
             this.pipeLayout = pHandle.get(0);
 
@@ -341,9 +493,17 @@ public final class RaindioRtReflectionManager implements AutoCloseable {
         destroyOutputImage();
         this.outWidth = safeW;
         this.outHeight = safeH;
-        // SLC-resident HW RT reflection grid (<=480x270 = ~6MB total, fits inside Apple M5 System Level Cache!)
-        this.hwWidth = Math.max(1, Math.min(480, (safeW + 1) / 2));
-        this.hwHeight = Math.max(1, Math.min(270, (safeH + 1) / 2));
+        // SLC-resident high-precision HW RT grid (<=640x360 = ~11MB total, 1:1 on half-res 720p/1080p, 5.6x lighter than 1440x900!)
+        long maxHwPixels = 640L * 360L;
+        long outPixels = (long) safeW * safeH;
+        if (outPixels <= maxHwPixels) {
+            this.hwWidth = safeW;
+            this.hwHeight = safeH;
+        } else {
+            double scale = Math.sqrt((double) maxHwPixels / (double) outPixels);
+            this.hwWidth = Math.max(1, (int) Math.floor(safeW * scale));
+            this.hwHeight = Math.max(1, (int) Math.floor(safeH * scale));
+        }
         this.hwRayBufferBytes = hwWidth * hwHeight * 32; // 2x vec4 per ray
         this.hwHitBufferBytes = hwWidth * hwHeight * 16; // 1x vec4 (RGBA32F) per hit
 
@@ -357,10 +517,14 @@ public final class RaindioRtReflectionManager implements AutoCloseable {
             this.hwHitImage = hit[0]; this.hwHitAlloc = hit[1]; this.hwHitView = hit[2];
 
             for (int i = 0; i < RING_SIZE; i++) {
-                long[] rb = createHostBuffer(stack, hwRayBufferBytes,
-                        VK12.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                // +4 bytes trailing GPU completion sentinel (written via vkCmdFillBuffer after compute finishes)
+                long[] rb = createHostBuffer(stack, hwRayBufferBytes + 4,
+                        VK12.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK12.VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                         Vma.VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | Vma.VMA_ALLOCATION_CREATE_MAPPED_BIT);
                 hwRayBufs[i] = rb[0]; hwRayAllocs[i] = rb[1]; hwRayMappedPtrs[i] = rb[2];
+                if (hwRayMappedPtrs[i] != 0L) {
+                    MemoryUtil.memPutInt(hwRayMappedPtrs[i] + hwRayBufferBytes, 0);
+                }
 
                 long[] hb = createHostBuffer(stack, hwHitBufferBytes,
                         VK12.VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
@@ -370,6 +534,12 @@ public final class RaindioRtReflectionManager implements AutoCloseable {
         }
         this.imageTransitioned = false;
         this.framesDispatched = 0L;
+        this.lastHitTag = -1;
+        this.lastKickedSlot = -1;
+        this.metalKickedThisFrame = false;
+        this.metalDryIdleThisFrame = false;
+        Arrays.fill(this.slotPoseValid, false);
+        Arrays.fill(this.slotSeq, 0);
     }
 
     private long[] create2DImage(MemoryStack stack, int w, int h, int format, int usage) {
@@ -458,7 +628,7 @@ public final class RaindioRtReflectionManager implements AutoCloseable {
         imgs.get(12).sampler(lpvLinearSamp).imageView(shBView).imageLayout(VK12.VK_IMAGE_LAYOUT_GENERAL);
         imgs.get(13).sampler(nearestSamp).imageView(c0View).imageLayout(VK12.VK_IMAGE_LAYOUT_GENERAL);
         imgs.get(14).sampler(linearRepeatSamp).imageView(noiseView).imageLayout(VK12.VK_IMAGE_LAYOUT_GENERAL);
-        imgs.get(15).sampler(nearestSamp).imageView(blockAtlasView).imageLayout(VK12.VK_IMAGE_LAYOUT_GENERAL);
+        imgs.get(15).sampler(linearSamp).imageView(blockAtlasView).imageLayout(VK12.VK_IMAGE_LAYOUT_GENERAL);
         imgs.get(16).sampler(nearestSamp).imageView(paletteLutView).imageLayout(VK12.VK_IMAGE_LAYOUT_GENERAL);
         imgs.get(17).sampler(voxelNearestSamp).imageView(voxelPaletteView).imageLayout(VK12.VK_IMAGE_LAYOUT_GENERAL);
         imgs.get(18).sampler(voxelNearestSamp).imageView(farPaletteView).imageLayout(VK12.VK_IMAGE_LAYOUT_GENERAL);
@@ -538,7 +708,7 @@ public final class RaindioRtReflectionManager implements AutoCloseable {
                 0, VK12.VK_ACCESS_TRANSFER_WRITE_BIT,
                 VK12.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK12.VK_PIPELINE_STAGE_TRANSFER_BIT);
         VkClearColorValue clearVal = VkClearColorValue.calloc(stack);
-        clearVal.float32(0, -1.0f).float32(1, 0.0f).float32(2, 0.0f).float32(3, 0.0f);
+        clearVal.float32(0, 0.0f).float32(1, 0.0f).float32(2, 0.0f).float32(3, 0.0f);
         VkImageSubresourceRange range = VkImageSubresourceRange.calloc(stack)
                 .aspectMask(VK12.VK_IMAGE_ASPECT_COLOR_BIT)
                 .baseMipLevel(0).levelCount(1)
@@ -546,6 +716,24 @@ public final class RaindioRtReflectionManager implements AutoCloseable {
         VK12.vkCmdClearColorImage(cmd, image, VK12.VK_IMAGE_LAYOUT_GENERAL, clearVal, range);
         transitionImage(cmd, stack, image,
                 VK12.VK_IMAGE_LAYOUT_GENERAL, VK12.VK_IMAGE_LAYOUT_GENERAL,
+                VK12.VK_ACCESS_TRANSFER_WRITE_BIT, VK12.VK_ACCESS_SHADER_READ_BIT,
+                VK12.VK_PIPELINE_STAGE_TRANSFER_BIT, VK12.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+    }
+
+    private static void clearHwHitImage(VkCommandBuffer cmd, MemoryStack stack, long image) {
+        transitionImage(cmd, stack, image,
+                VK12.VK_IMAGE_LAYOUT_GENERAL, VK12.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                VK12.VK_ACCESS_SHADER_READ_BIT, VK12.VK_ACCESS_TRANSFER_WRITE_BIT,
+                VK12.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK12.VK_PIPELINE_STAGE_TRANSFER_BIT);
+        VkClearColorValue clearVal = VkClearColorValue.calloc(stack);
+        clearVal.float32(0, 0.0f).float32(1, 0.0f).float32(2, 0.0f).float32(3, 0.0f);
+        VkImageSubresourceRange range = VkImageSubresourceRange.calloc(stack)
+                .aspectMask(VK12.VK_IMAGE_ASPECT_COLOR_BIT)
+                .baseMipLevel(0).levelCount(1)
+                .baseArrayLayer(0).layerCount(1);
+        VK12.vkCmdClearColorImage(cmd, image, VK12.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, clearVal, range);
+        transitionImage(cmd, stack, image,
+                VK12.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK12.VK_IMAGE_LAYOUT_GENERAL,
                 VK12.VK_ACCESS_TRANSFER_WRITE_BIT, VK12.VK_ACCESS_SHADER_READ_BIT,
                 VK12.VK_PIPELINE_STAGE_TRANSFER_BIT, VK12.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
     }

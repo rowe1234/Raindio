@@ -23,6 +23,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.nio.IntBuffer;
 import java.nio.LongBuffer;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -31,6 +32,7 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.client.renderer.state.level.CameraRenderState;
+import net.minecraft.core.Direction;
 import net.minecraft.core.SectionPos;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.item.Item;
@@ -38,6 +40,7 @@ import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.WallTorchBlock;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.LevelChunkSection;
@@ -68,6 +71,7 @@ import org.lwjgl.vulkan.VkImageSubresourceRange;
 import org.lwjgl.vulkan.VkImageViewCreateInfo;
 import org.lwjgl.vulkan.VkPipelineLayoutCreateInfo;
 import org.lwjgl.vulkan.VkPipelineShaderStageCreateInfo;
+import org.lwjgl.vulkan.VkPushConstantRange;
 import org.lwjgl.vulkan.VkShaderModuleCreateInfo;
 import org.lwjgl.vulkan.VkWriteDescriptorSet;
 
@@ -81,20 +85,27 @@ import org.lwjgl.vulkan.VkWriteDescriptorSet;
  *     * 5-tap Spatial Reservoir Reuse (DI + GI) + Neighbor visibility check + Final PBR/GI Resolve -> pointLightTex
  */
 public final class RaindioPointLightManager implements AutoCloseable {
-    private static final String TEMPORAL_SPV = "/assets/raindio/shaders/spirv/compute/restir_di_gi_temporal.comp.spv";
-    private static final String SPATIAL_SPV  = "/assets/raindio/shaders/spirv/compute/restir_di_gi_spatial_resolve.comp.spv";
+    private static final String TEMPORAL_SPV        = "/assets/raindio/shaders/spirv/compute/restir_di_gi_temporal.comp.spv";
+    private static final String SPATIAL_SPV         = "/assets/raindio/shaders/spirv/compute/restir_di_gi_spatial_resolve.comp.spv";
+    private static final String DENOISE_TEMP_SPV    = "/assets/raindio/shaders/spirv/compute/restir_denoise_temporal.comp.spv";
+    private static final String DENOISE_ATROUS_SPV  = "/assets/raindio/shaders/spirv/compute/restir_denoise_atrous.comp.spv";
+    private static final String SHARC_RESOLVE_SPV   = "/assets/raindio/shaders/spirv/compute/sharc_resolve.comp.spv";
+
+    private static final int SHARC_CAPACITY = 262144;
+    private static final int SHARC_ENTRY_BYTES = 48;
+    private static final long SHARC_BUFFER_BYTES = (long) SHARC_CAPACITY * SHARC_ENTRY_BYTES; // 12 MB VRAM
 
     private static final int RING_SIZE = 4;
     private static final int MAX_LIGHTS = 512;
     private static final int MAX_ENTITIES = 64;
     private static final int ENTITY_SECTION_OFFSET = 16 + MAX_LIGHTS * 32; // 16,400
     private static final int SSBO_BYTES = ENTITY_SECTION_OFFSET + 16 + MAX_ENTITIES * 32; // 18,464 bytes
-    private static final int SCAN_SECTION_RADIUS = 3; // +-3 sections = 48 blocks (faster RT culling)
-    private static final double MAX_LIGHT_DIST = 48.0;
+    private static final int SCAN_SECTION_RADIUS = 4; // +-4 sections = 64 blocks (matches 128x64x128 LPV GI reach)
+    private static final double MAX_LIGHT_DIST = 60.0;
     private static final double MAX_LIGHT_DIST_SQ = MAX_LIGHT_DIST * MAX_LIGHT_DIST;
     private static final double MAX_ENTITY_SHADOW_DIST_SQ = 32.0 * 32.0;
-    private static final int MAX_SECTIONS_NEW_PER_FRAME = 10;
-    private static final int MAX_SECTIONS_REFRESH_PER_FRAME = 3;
+    private static final int MAX_SECTIONS_NEW_PER_FRAME = 6;
+    private static final int MAX_SECTIONS_REFRESH_PER_FRAME = 2;
 
     private record CachedLight(
             double x, double y, double z,
@@ -124,6 +135,7 @@ public final class RaindioPointLightManager implements AutoCloseable {
 
     private ClientLevel lastLevel = null;
     private int refreshCursor = 0;
+    private int centerScanTick = 0;
     private int activeLightCount = 0;
 
     // Vulkan native compute resources (2-pass ReSTIR DI + GI)
@@ -135,18 +147,40 @@ public final class RaindioPointLightManager implements AutoCloseable {
     private long spatialDescLayout  = VK12.VK_NULL_HANDLE;
     private long spatialPipeLayout  = VK12.VK_NULL_HANDLE;
     private long spatialPipeline    = VK12.VK_NULL_HANDLE;
-    private long descriptorPool     = VK12.VK_NULL_HANDLE;
+    private long denoiseTempDescLayout   = VK12.VK_NULL_HANDLE;
+    private long denoiseTempPipeLayout   = VK12.VK_NULL_HANDLE;
+    private long denoiseTempPipeline     = VK12.VK_NULL_HANDLE;
+    private long denoiseAtrousDescLayout = VK12.VK_NULL_HANDLE;
+    private long denoiseAtrousPipeLayout = VK12.VK_NULL_HANDLE;
+    private long denoiseAtrousPipeline   = VK12.VK_NULL_HANDLE;
+    private long sharcDescLayout         = VK12.VK_NULL_HANDLE;
+    private long sharcPipeLayout         = VK12.VK_NULL_HANDLE;
+    private long sharcPipeline           = VK12.VK_NULL_HANDLE;
+    private long descriptorPool          = VK12.VK_NULL_HANDLE;
 
-    private final long[] temporalDescSets = new long[RING_SIZE];
-    private final long[] spatialDescSets  = new long[RING_SIZE];
-    private final long[] ssboBuffers      = new long[RING_SIZE];
-    private final long[] ssboAllocs       = new long[RING_SIZE];
+    private long sharcBuffer = VK12.VK_NULL_HANDLE;
+    private long sharcAlloc  = 0L;
+    private boolean needsSharcClear = true;
+
+    private final long[] temporalDescSets     = new long[RING_SIZE];
+    private final long[] spatialDescSets      = new long[RING_SIZE];
+    private final long[] denoiseTempDescSets  = new long[RING_SIZE];
+    private final long[] denoiseAtrousSetsA   = new long[RING_SIZE];
+    private final long[] denoiseAtrousSetsB   = new long[RING_SIZE];
+    private final long[] denoiseAtrousSetsC   = new long[RING_SIZE];
+    private final long[] sharcDescSets        = new long[RING_SIZE];
+    private final long[] ssboBuffers          = new long[RING_SIZE];
+    private final long[] ssboAllocs           = new long[RING_SIZE];
+    private final long[] ssboMappedPtrs       = new long[RING_SIZE];
     private int ringIndex = 0;
+    private int lastDispatchedSlot = 0;
 
-    // Persistent Ping-Pong ReSTIR Reservoir Textures (internal resolution) + final outImage
+    // Persistent Ping-Pong ReSTIR Reservoir Textures (half/full res) + SVGF Denoise History/Scratch + final outImage
     private int outWidth = -1;
     private int outHeight = -1;
     private long outImage = VK12.VK_NULL_HANDLE, outAlloc = 0L, outView = VK12.VK_NULL_HANDLE;
+    private long denoiseScratchImg = VK12.VK_NULL_HANDLE, denoiseScratchAlloc = 0L, denoiseScratchView = VK12.VK_NULL_HANDLE;
+    private final long[] denoiseHistImg = new long[2], denoiseHistAlloc = new long[2], denoiseHistView = new long[2];
     private final long[] diResImg = new long[2], diResAlloc = new long[2], diResView = new long[2];
     private final long[] giPosImg = new long[2], giPosAlloc = new long[2], giPosView = new long[2];
     private final long[] giRadImg = new long[2], giRadAlloc = new long[2], giRadView = new long[2];
@@ -165,6 +199,14 @@ public final class RaindioPointLightManager implements AutoCloseable {
 
     public int activeLightCount() {
         return activeLightCount;
+    }
+
+    public long activeLightSsbo() {
+        return ssboBuffers[lastDispatchedSlot];
+    }
+
+    public static int lightSsboBytes() {
+        return SSBO_BYTES;
     }
 
     /**
@@ -254,6 +296,7 @@ public final class RaindioPointLightManager implements AutoCloseable {
             refreshCursor = 0;
             lastLevel = level;
             historyValid = false;
+            needsSharcClear = true;
         }
 
         double camX = cameraState.pos.x;
@@ -268,19 +311,30 @@ public final class RaindioPointLightManager implements AutoCloseable {
         int maxSY = level.getMaxSectionY();
 
         if (centerSY >= minSY && centerSY <= maxSY) {
-            scanAndCacheSection(level, centerSX, centerSY, centerSZ);
+            long centerKey = SectionPos.asLong(centerSX, centerSY, centerSZ);
+            if (!sectionCache.containsKey(centerKey) || (++centerScanTick % 3) == 0) {
+                scanAndCacheSection(level, centerSX, centerSY, centerSZ);
+            }
         }
 
+        // Prioritize closest uncached sections to player first within a smooth per-frame budget
         int newlyScanned = 0;
-        for (int sx = centerSX - SCAN_SECTION_RADIUS; sx <= centerSX + SCAN_SECTION_RADIUS && newlyScanned < MAX_SECTIONS_NEW_PER_FRAME; sx++) {
-            for (int sz = centerSZ - SCAN_SECTION_RADIUS; sz <= centerSZ + SCAN_SECTION_RADIUS && newlyScanned < MAX_SECTIONS_NEW_PER_FRAME; sz++) {
-                int yStart = Math.max(minSY, centerSY - SCAN_SECTION_RADIUS);
-                int yEnd = Math.min(maxSY, centerSY + SCAN_SECTION_RADIUS);
-                for (int sy = yStart; sy <= yEnd && newlyScanned < MAX_SECTIONS_NEW_PER_FRAME; sy++) {
-                    long key = SectionPos.asLong(sx, sy, sz);
-                    if (!sectionCache.containsKey(key)) {
-                        scanAndCacheSection(level, sx, sy, sz);
-                        newlyScanned++;
+        for (int ring = 1; ring <= SCAN_SECTION_RADIUS && newlyScanned < 4; ring++) {
+            for (int dx = -ring; dx <= ring && newlyScanned < 4; dx++) {
+                for (int dz = -ring; dz <= ring && newlyScanned < 4; dz++) {
+                    int maxHoriz = Math.max(Math.abs(dx), Math.abs(dz));
+                    int yStart = Math.max(minSY, centerSY - ring);
+                    int yEnd = Math.min(maxSY, centerSY + ring);
+                    for (int sy = yStart; sy <= yEnd && newlyScanned < 4; sy++) {
+                        int dy = Math.abs(sy - centerSY);
+                        if (Math.max(maxHoriz, dy) != ring) continue;
+                        int sx = centerSX + dx;
+                        int sz = centerSZ + dz;
+                        long key = SectionPos.asLong(sx, sy, sz);
+                        if (!sectionCache.containsKey(key)) {
+                            scanAndCacheSection(level, sx, sy, sz);
+                            newlyScanned++;
+                        }
                     }
                 }
             }
@@ -497,7 +551,7 @@ public final class RaindioPointLightManager implements AutoCloseable {
         if (sectionIndex < 0 || sectionIndex >= sections.length) return;
 
         LevelChunkSection section = sections[sectionIndex];
-        if (section == null || section.hasOnlyAir()) {
+        if (section == null || section.hasOnlyAir() || !section.maybeHas(st -> st.getLightEmission() >= 4)) {
             sectionCache.put(key, List.of());
             return;
         }
@@ -518,12 +572,24 @@ public final class RaindioPointLightManager implements AutoCloseable {
                     if (spec == null) continue;
 
                     Block b = state.getBlock();
-                    double yOffset = (b == Blocks.TORCH || b == Blocks.SOUL_TORCH || b == Blocks.REDSTONE_TORCH)
-                            ? 0.72 : 0.55;
+                    double xOffset = 0.5;
+                    double yOffset = 0.55;
+                    double zOffset = 0.5;
+                    if (b == Blocks.TORCH || b == Blocks.SOUL_TORCH || b == Blocks.REDSTONE_TORCH) {
+                        yOffset = 0.72;
+                    } else if (b == Blocks.WALL_TORCH || b == Blocks.SOUL_WALL_TORCH || b == Blocks.REDSTONE_WALL_TORCH) {
+                        yOffset = 0.76;
+                        if (state.hasProperty(WallTorchBlock.FACING)) {
+                            Direction facing = state.getValue(WallTorchBlock.FACING);
+                            // Shift toward the attached wall while keeping ~0.32m clearance to avoid self-occlusion
+                            xOffset -= facing.getStepX() * 0.18;
+                            zOffset -= facing.getStepZ() * 0.18;
+                        }
+                    }
 
                     if (found == null) found = new ArrayList<>(8);
                     found.add(new CachedLight(
-                            baseX + lx + 0.5, baseY + ly + yOffset, baseZ + lz + 0.5,
+                            baseX + lx + xOffset, baseY + ly + yOffset, baseZ + lz + zOffset,
                             spec[0], spec[1], spec[2], spec[3], spec[4]
                     ));
                 }
@@ -537,10 +603,10 @@ public final class RaindioPointLightManager implements AutoCloseable {
         Block b = state.getBlock();
         if (b == Blocks.SOUL_TORCH || b == Blocks.SOUL_WALL_TORCH
                 || b == Blocks.SOUL_LANTERN || b == Blocks.SOUL_CAMPFIRE || b == Blocks.SOUL_FIRE) {
-            return new float[] { 8.0f, 0.10f, 0.78f, 1.00f, 0.82f };
+            return new float[] { 8.5f, 0.10f, 0.78f, 1.00f, 0.92f };
         }
         if (b == Blocks.TORCH || b == Blocks.WALL_TORCH || b == Blocks.CAMPFIRE || b == Blocks.FIRE) {
-            return new float[] { 8.5f, 1.00f, 0.46f, 0.10f, 0.85f };
+            return new float[] { 9.5f, 1.00f, 0.46f, 0.10f, 1.05f };
         }
         if (b == Blocks.LANTERN || b == Blocks.JACK_O_LANTERN) {
             return new float[] { 9.5f, 1.00f, 0.54f, 0.14f, 0.98f };
@@ -681,7 +747,7 @@ public final class RaindioPointLightManager implements AutoCloseable {
             }
         }
 
-        ensureOutputImages(att.width(), att.height());
+        ensureOutputImages(att.pointLightWidth(), att.pointLightHeight());
         if (outView == VK12.VK_NULL_HANDLE) return false;
 
         VkCommandBuffer cmd = accessor.raindio$commandBuffer();
@@ -713,32 +779,38 @@ public final class RaindioPointLightManager implements AutoCloseable {
         ssboStaging.putInt(ENTITY_SECTION_OFFSET + 8, ddaTaps);
 
         int slot = ringIndex;
+        lastDispatchedSlot = slot;
         ringIndex = (ringIndex + 1) % RING_SIZE;
 
         int prevIdx = reservoirIdx;
         int curIdx = 1 - reservoirIdx;
 
         try (MemoryStack stack = MemoryStack.stackPush()) {
-            PointerBuffer pMapped = stack.mallocPointer(1);
-            checkVk(Vma.vmaMapMemory(vmaAllocator, ssboAllocs[slot], pMapped), "vmaMapMemory(restirSSBO)");
-            MemoryUtil.memCopy(MemoryUtil.memAddress(ssboStaging), pMapped.get(0), SSBO_BYTES);
-            Vma.vmaFlushAllocation(vmaAllocator, ssboAllocs[slot], 0, VK12.VK_WHOLE_SIZE);
-            Vma.vmaUnmapMemory(vmaAllocator, ssboAllocs[slot]);
+            // UMA persistent mapping: zero per-frame vmaMapMemory/vmaUnmapMemory overhead
+            MemoryUtil.memCopy(MemoryUtil.memAddress(ssboStaging), ssboMappedPtrs[slot], SSBO_BYTES);
+            Vma.vmaFlushAllocation(vmaAllocator, ssboAllocs[slot], 0, SSBO_BYTES);
 
             if (!imagesTransitioned) {
                 clearAndInitImage(cmd, stack, outImage);
+                clearAndInitImage(cmd, stack, denoiseScratchImg);
                 for (int i = 0; i < 2; i++) {
                     clearAndInitImage(cmd, stack, diResImg[i]);
                     clearAndInitImage(cmd, stack, giPosImg[i]);
                     clearAndInitImage(cmd, stack, giRadImg[i]);
                     clearAndInitImage(cmd, stack, geoImg[i]);
+                    clearAndInitImage(cmd, stack, denoiseHistImg[i]);
                 }
                 imagesTransitioned = true;
             }
 
+            if (needsSharcClear && sharcBuffer != VK12.VK_NULL_HANDLE) {
+                VK12.vkCmdFillBuffer(cmd, sharcBuffer, 0, SHARC_BUFFER_BYTES, 0);
+                needsSharcClear = false;
+            }
+
             VulkanCommandEncoder.memoryBarrier(cmd, stack);
 
-            // ==================== Pass 1: ReSTIR DI + GI Initial Sampling & Temporal Reuse ====================
+            // ==================== Pass 1: ReSTIR DI + GI Initial Sampling & Temporal Reuse + SHARC Update/Query ====================
             updateTemporalDescriptorSet(
                     stack, temporalDescSets[slot], frameUbo, ssboBuffers[slot],
                     c0View, c1View, c2View, c6View, d0View,
@@ -746,7 +818,8 @@ public final class RaindioPointLightManager implements AutoCloseable {
                     nearestSamp, linearSamp,
                     lpv.shRView(), lpv.shGView(), lpv.shBView(), lpv.linearRepeatSampler(),
                     lpv.voxelMaskView(), lpv.subVoxelView(), lpv.nearestRepeatSampler(),
-                    diResView[curIdx], giPosView[curIdx], giRadView[curIdx], geoView[curIdx]
+                    diResView[curIdx], giPosView[curIdx], giRadView[curIdx], geoView[curIdx],
+                    sharcBuffer
             );
 
             int groupsX = (outWidth + 15) / 16;
@@ -756,6 +829,14 @@ public final class RaindioPointLightManager implements AutoCloseable {
             VK12.vkCmdBindDescriptorSets(cmd, VK12.VK_PIPELINE_BIND_POINT_COMPUTE,
                     temporalPipeLayout, 0, stack.longs(temporalDescSets[slot]), null);
             VK12.vkCmdDispatch(cmd, groupsX, groupsY, 1);
+
+            // ==================== Pass 1b: SHARC World-Space Radiance Cache Resolve & Stale Eviction ====================
+            VulkanCommandEncoder.memoryBarrier(cmd, stack);
+            updateSharcDescriptorSet(stack, sharcDescSets[slot], frameUbo, sharcBuffer);
+            VK12.vkCmdBindPipeline(cmd, VK12.VK_PIPELINE_BIND_POINT_COMPUTE, sharcPipeline);
+            VK12.vkCmdBindDescriptorSets(cmd, VK12.VK_PIPELINE_BIND_POINT_COMPUTE,
+                    sharcPipeLayout, 0, stack.longs(sharcDescSets[slot]), null);
+            VK12.vkCmdDispatch(cmd, SHARC_CAPACITY / 256, 1, 1);
 
             // Barrier: Pass 1 writes curIdx reservoirs -> Pass 2 reads curIdx reservoirs
             barrierComputeWriteToRead(cmd, stack, diResImg[curIdx]);
@@ -779,7 +860,59 @@ public final class RaindioPointLightManager implements AutoCloseable {
                     spatialPipeLayout, 0, stack.longs(spatialDescSets[slot]), null);
             VK12.vkCmdDispatch(cmd, groupsX, groupsY, 1);
 
-            // Copy resolved outImage -> att.pointLightTex()
+            // ==================== Pass 2b: Spatiotemporal Firefly Variance Clamping + Temporal EMA ====================
+            barrierComputeWriteToRead(cmd, stack, outImage);
+            updateDenoiseTempDescriptorSet(
+                    stack, denoiseTempDescSets[slot], frameUbo,
+                    outView, denoiseHistView[prevIdx], geoView[curIdx], geoView[prevIdx], d0View,
+                    nearestSamp, denoiseHistView[curIdx]
+            );
+            IntBuffer denoisePush = stack.mallocInt(4);
+            denoisePush.put(0, historyValid ? 1 : 0).put(1, 0).put(2, 0).put(3, 0);
+            VK12.vkCmdBindPipeline(cmd, VK12.VK_PIPELINE_BIND_POINT_COMPUTE, denoiseTempPipeline);
+            VK12.vkCmdPushConstants(cmd, denoiseTempPipeLayout, VK12.VK_SHADER_STAGE_COMPUTE_BIT, 0, denoisePush);
+            VK12.vkCmdBindDescriptorSets(cmd, VK12.VK_PIPELINE_BIND_POINT_COMPUTE,
+                    denoiseTempPipeLayout, 0, stack.longs(denoiseTempDescSets[slot]), null);
+            VK12.vkCmdDispatch(cmd, groupsX, groupsY, 1);
+
+            // ==================== Pass 2c: Cascaded Edge-Stopping A-Trous Wavelet (Step 1 -> outImage) ====================
+            barrierComputeWriteToRead(cmd, stack, denoiseHistImg[curIdx]);
+            updateDenoiseAtrousDescriptorSet(
+                    stack, denoiseAtrousSetsA[slot], frameUbo,
+                    denoiseHistView[curIdx], geoView[curIdx], nearestSamp, outView
+            );
+            denoisePush.put(0, 1);
+            VK12.vkCmdBindPipeline(cmd, VK12.VK_PIPELINE_BIND_POINT_COMPUTE, denoiseAtrousPipeline);
+            VK12.vkCmdPushConstants(cmd, denoiseAtrousPipeLayout, VK12.VK_SHADER_STAGE_COMPUTE_BIT, 0, denoisePush);
+            VK12.vkCmdBindDescriptorSets(cmd, VK12.VK_PIPELINE_BIND_POINT_COMPUTE,
+                    denoiseAtrousPipeLayout, 0, stack.longs(denoiseAtrousSetsA[slot]), null);
+            VK12.vkCmdDispatch(cmd, groupsX, groupsY, 1);
+
+            // ==================== Pass 2d: Cascaded Edge-Stopping A-Trous Wavelet (Step 2 -> denoiseScratchImg) ====================
+            barrierComputeWriteToRead(cmd, stack, outImage);
+            updateDenoiseAtrousDescriptorSet(
+                    stack, denoiseAtrousSetsB[slot], frameUbo,
+                    outView, geoView[curIdx], nearestSamp, denoiseScratchView
+            );
+            denoisePush.put(0, 2);
+            VK12.vkCmdPushConstants(cmd, denoiseAtrousPipeLayout, VK12.VK_SHADER_STAGE_COMPUTE_BIT, 0, denoisePush);
+            VK12.vkCmdBindDescriptorSets(cmd, VK12.VK_PIPELINE_BIND_POINT_COMPUTE,
+                    denoiseAtrousPipeLayout, 0, stack.longs(denoiseAtrousSetsB[slot]), null);
+            VK12.vkCmdDispatch(cmd, groupsX, groupsY, 1);
+
+            // ==================== Pass 2e: Cascaded Edge-Stopping A-Trous Wavelet (Step 4 -> outImage) ====================
+            barrierComputeWriteToRead(cmd, stack, denoiseScratchImg);
+            updateDenoiseAtrousDescriptorSet(
+                    stack, denoiseAtrousSetsC[slot], frameUbo,
+                    denoiseScratchView, geoView[curIdx], nearestSamp, outView
+            );
+            denoisePush.put(0, 4);
+            VK12.vkCmdPushConstants(cmd, denoiseAtrousPipeLayout, VK12.VK_SHADER_STAGE_COMPUTE_BIT, 0, denoisePush);
+            VK12.vkCmdBindDescriptorSets(cmd, VK12.VK_PIPELINE_BIND_POINT_COMPUTE,
+                    denoiseAtrousPipeLayout, 0, stack.longs(denoiseAtrousSetsC[slot]), null);
+            VK12.vkCmdDispatch(cmd, groupsX, groupsY, 1);
+
+            // Copy denoised outImage -> att.pointLightTex()
             transitionImage(cmd, stack, outImage,
                     VK12.VK_IMAGE_LAYOUT_GENERAL, VK12.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                     VK12.VK_ACCESS_SHADER_WRITE_BIT, VK12.VK_ACCESS_TRANSFER_READ_BIT,
@@ -808,8 +941,6 @@ public final class RaindioPointLightManager implements AutoCloseable {
                     VK12.VK_IMAGE_LAYOUT_GENERAL, VK12.VK_IMAGE_LAYOUT_GENERAL,
                     VK12.VK_ACCESS_TRANSFER_WRITE_BIT, VK12.VK_ACCESS_SHADER_READ_BIT,
                     VK12.VK_PIPELINE_STAGE_TRANSFER_BIT, VK12.VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK12.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-
-            VulkanCommandEncoder.memoryBarrier(cmd, stack);
         }
 
         reservoirIdx = curIdx;
@@ -821,18 +952,22 @@ public final class RaindioPointLightManager implements AutoCloseable {
         this.vkDevice = dev.vkDevice();
         this.vmaAllocator = dev.vma();
 
-        byte[] temporalSpv = readResource(TEMPORAL_SPV);
-        byte[] spatialSpv  = readResource(SPATIAL_SPV);
+        byte[] temporalSpv      = readResource(TEMPORAL_SPV);
+        byte[] spatialSpv       = readResource(SPATIAL_SPV);
+        byte[] denoiseTempSpv   = readResource(DENOISE_TEMP_SPV);
+        byte[] denoiseAtrousSpv = readResource(DENOISE_ATROUS_SPV);
+        byte[] sharcResolveSpv  = readResource(SHARC_RESOLVE_SPV);
 
         try (MemoryStack stack = MemoryStack.stackPush()) {
             LongBuffer pHandle = stack.mallocLong(1);
 
-            // Temporal layout: 0=UBO, 1=SSBO, 2..15=14 samplers, 16..19=4 storage images
-            VkDescriptorSetLayoutBinding.Buffer tBindings = VkDescriptorSetLayoutBinding.calloc(20, stack);
+            // Temporal layout: 0=UBO, 1=SSBO, 2..15=14 samplers, 16..19=4 storage images, 20=SHARC SSBO
+            VkDescriptorSetLayoutBinding.Buffer tBindings = VkDescriptorSetLayoutBinding.calloc(21, stack);
             bind(tBindings.get(0), 0, VK12.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
             bind(tBindings.get(1), 1, VK12.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
             for (int i = 2; i <= 15; i++) bind(tBindings.get(i), i, VK12.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
             for (int i = 16; i <= 19; i++) bind(tBindings.get(i), i, VK12.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+            bind(tBindings.get(20), 20, VK12.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
 
             VkDescriptorSetLayoutCreateInfo tLayoutInfo = VkDescriptorSetLayoutCreateInfo.calloc(stack)
                     .sType$Default().pBindings(tBindings);
@@ -863,20 +998,94 @@ public final class RaindioPointLightManager implements AutoCloseable {
             this.spatialPipeLayout = pHandle.get(0);
             this.spatialPipeline = createComputePipeline(stack, spatialSpv, spatialPipeLayout);
 
-            // Descriptor pool for both passes across RING_SIZE frames
+            // Denoise Temporal layout: 0=UBO, 1..5=5 samplers, 6=1 storage image + 16-byte push constant
+            VkPushConstantRange.Buffer pushRange = VkPushConstantRange.calloc(1, stack)
+                    .stageFlags(VK12.VK_SHADER_STAGE_COMPUTE_BIT).offset(0).size(16);
+
+            VkDescriptorSetLayoutBinding.Buffer dtBindings = VkDescriptorSetLayoutBinding.calloc(7, stack);
+            bind(dtBindings.get(0), 0, VK12.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
+            for (int i = 1; i <= 5; i++) bind(dtBindings.get(i), i, VK12.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+            bind(dtBindings.get(6), 6, VK12.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+
+            VkDescriptorSetLayoutCreateInfo dtLayoutInfo = VkDescriptorSetLayoutCreateInfo.calloc(stack)
+                    .sType$Default().pBindings(dtBindings);
+            checkVk(VK12.vkCreateDescriptorSetLayout(vkDevice, dtLayoutInfo, null, pHandle), "vkCreateDescriptorSetLayout(denoiseTemp)");
+            this.denoiseTempDescLayout = pHandle.get(0);
+
+            VkPipelineLayoutCreateInfo dtPLayoutInfo = VkPipelineLayoutCreateInfo.calloc(stack)
+                    .sType$Default().pSetLayouts(stack.longs(denoiseTempDescLayout)).pPushConstantRanges(pushRange);
+            checkVk(VK12.vkCreatePipelineLayout(vkDevice, dtPLayoutInfo, null, pHandle), "vkCreatePipelineLayout(denoiseTemp)");
+            this.denoiseTempPipeLayout = pHandle.get(0);
+            this.denoiseTempPipeline = createComputePipeline(stack, denoiseTempSpv, denoiseTempPipeLayout);
+
+            // Denoise A-Trous layout: 0=UBO, 1..2=2 samplers, 3=1 storage image + 16-byte push constant
+            VkDescriptorSetLayoutBinding.Buffer daBindings = VkDescriptorSetLayoutBinding.calloc(4, stack);
+            bind(daBindings.get(0), 0, VK12.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
+            bind(daBindings.get(1), 1, VK12.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+            bind(daBindings.get(2), 2, VK12.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+            bind(daBindings.get(3), 3, VK12.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+
+            VkDescriptorSetLayoutCreateInfo daLayoutInfo = VkDescriptorSetLayoutCreateInfo.calloc(stack)
+                    .sType$Default().pBindings(daBindings);
+            checkVk(VK12.vkCreateDescriptorSetLayout(vkDevice, daLayoutInfo, null, pHandle), "vkCreateDescriptorSetLayout(denoiseAtrous)");
+            this.denoiseAtrousDescLayout = pHandle.get(0);
+
+            VkPipelineLayoutCreateInfo daPLayoutInfo = VkPipelineLayoutCreateInfo.calloc(stack)
+                    .sType$Default().pSetLayouts(stack.longs(denoiseAtrousDescLayout)).pPushConstantRanges(pushRange);
+            checkVk(VK12.vkCreatePipelineLayout(vkDevice, daPLayoutInfo, null, pHandle), "vkCreatePipelineLayout(denoiseAtrous)");
+            this.denoiseAtrousPipeLayout = pHandle.get(0);
+            this.denoiseAtrousPipeline = createComputePipeline(stack, denoiseAtrousSpv, denoiseAtrousPipeLayout);
+
+            // SHARC World-Space Radiance Cache Resolve layout: 0=UBO, 1=SHARC SSBO
+            VkDescriptorSetLayoutBinding.Buffer sharcBindings = VkDescriptorSetLayoutBinding.calloc(2, stack);
+            bind(sharcBindings.get(0), 0, VK12.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
+            bind(sharcBindings.get(1), 1, VK12.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+
+            VkDescriptorSetLayoutCreateInfo sharcLayoutInfo = VkDescriptorSetLayoutCreateInfo.calloc(stack)
+                    .sType$Default().pBindings(sharcBindings);
+            checkVk(VK12.vkCreateDescriptorSetLayout(vkDevice, sharcLayoutInfo, null, pHandle), "vkCreateDescriptorSetLayout(sharc)");
+            this.sharcDescLayout = pHandle.get(0);
+
+            VkPipelineLayoutCreateInfo sharcPLayoutInfo = VkPipelineLayoutCreateInfo.calloc(stack)
+                    .sType$Default().pSetLayouts(stack.longs(sharcDescLayout));
+            checkVk(VK12.vkCreatePipelineLayout(vkDevice, sharcPLayoutInfo, null, pHandle), "vkCreatePipelineLayout(sharc)");
+            this.sharcPipeLayout = pHandle.get(0);
+            this.sharcPipeline = createComputePipeline(stack, sharcResolveSpv, sharcPipeLayout);
+
+            // Descriptor pool for ReSTIR + SHARC + 3-Pass Spatiotemporal A-Trous Denoiser across RING_SIZE frames
             VkDescriptorPoolSize.Buffer poolSizes = VkDescriptorPoolSize.calloc(4, stack);
-            poolSizes.get(0).type(VK12.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER).descriptorCount(RING_SIZE * 2);
-            poolSizes.get(1).type(VK12.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER).descriptorCount(RING_SIZE * 2);
-            poolSizes.get(2).type(VK12.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER).descriptorCount(RING_SIZE * (14 + 13));
-            poolSizes.get(3).type(VK12.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE).descriptorCount(RING_SIZE * (4 + 1));
+            poolSizes.get(0).type(VK12.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER).descriptorCount(RING_SIZE * 7);
+            poolSizes.get(1).type(VK12.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER).descriptorCount(RING_SIZE * 4);
+            poolSizes.get(2).type(VK12.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER).descriptorCount(RING_SIZE * (14 + 13 + 5 + 2 + 2 + 2));
+            poolSizes.get(3).type(VK12.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE).descriptorCount(RING_SIZE * (4 + 1 + 1 + 1 + 1 + 1));
 
             VkDescriptorPoolCreateInfo poolInfo = VkDescriptorPoolCreateInfo.calloc(stack)
-                    .sType$Default().maxSets(RING_SIZE * 2).pPoolSizes(poolSizes);
+                    .sType$Default().maxSets(RING_SIZE * 7).pPoolSizes(poolSizes);
             checkVk(VK12.vkCreateDescriptorPool(vkDevice, poolInfo, null, pHandle), "vkCreateDescriptorPool(restir)");
             this.descriptorPool = pHandle.get(0);
 
             allocateSets(stack, temporalDescLayout, temporalDescSets);
             allocateSets(stack, spatialDescLayout, spatialDescSets);
+            allocateSets(stack, denoiseTempDescLayout, denoiseTempDescSets);
+            allocateSets(stack, denoiseAtrousDescLayout, denoiseAtrousSetsA);
+            allocateSets(stack, denoiseAtrousDescLayout, denoiseAtrousSetsB);
+            allocateSets(stack, denoiseAtrousDescLayout, denoiseAtrousSetsC);
+            allocateSets(stack, sharcDescLayout, sharcDescSets);
+
+            // Allocate 12 MB device-local SHARC World-Space Radiance Cache SSBO
+            VkBufferCreateInfo sharcBufInfo = VkBufferCreateInfo.calloc(stack)
+                    .sType$Default()
+                    .size(SHARC_BUFFER_BYTES)
+                    .usage(VK12.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK12.VK_BUFFER_USAGE_TRANSFER_DST_BIT)
+                    .sharingMode(VK12.VK_SHARING_MODE_EXCLUSIVE);
+            VmaAllocationCreateInfo sharcVmaAlloc = VmaAllocationCreateInfo.calloc(stack)
+                    .usage(Vma.VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE);
+            LongBuffer pSharcBuf = stack.mallocLong(1);
+            PointerBuffer pSharcAlloc = stack.mallocPointer(1);
+            checkVk(Vma.vmaCreateBuffer(vmaAllocator, sharcBufInfo, sharcVmaAlloc, pSharcBuf, pSharcAlloc, null), "vmaCreateBuffer(sharcCache)");
+            this.sharcBuffer = pSharcBuf.get(0);
+            this.sharcAlloc = pSharcAlloc.get(0);
+            this.needsSharcClear = true;
 
             for (int i = 0; i < RING_SIZE; i++) {
                 VkBufferCreateInfo bufInfo = VkBufferCreateInfo.calloc(stack)
@@ -890,9 +1099,12 @@ public final class RaindioPointLightManager implements AutoCloseable {
 
                 LongBuffer pBuf = stack.mallocLong(1);
                 PointerBuffer pAlloc = stack.mallocPointer(1);
+                PointerBuffer pMap = stack.mallocPointer(1);
                 checkVk(Vma.vmaCreateBuffer(vmaAllocator, bufInfo, vmaAlloc, pBuf, pAlloc, null), "vmaCreateBuffer(restirSSBO)");
                 ssboBuffers[i] = pBuf.get(0);
                 ssboAllocs[i] = pAlloc.get(0);
+                checkVk(Vma.vmaMapMemory(vmaAllocator, ssboAllocs[i], pMap), "vmaMapMemory(restirSSBO-persistent)");
+                ssboMappedPtrs[i] = pMap.get(0);
             }
         }
 
@@ -951,15 +1163,18 @@ public final class RaindioPointLightManager implements AutoCloseable {
         this.outHeight = safeH;
         try (MemoryStack stack = MemoryStack.stackPush()) {
             long[] out = create2DImage(stack, safeW, safeH, VK12.VK_FORMAT_R16G16B16A16_SFLOAT,
-                    VK12.VK_IMAGE_USAGE_STORAGE_BIT | VK12.VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK12.VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+                    VK12.VK_IMAGE_USAGE_STORAGE_BIT | VK12.VK_IMAGE_USAGE_SAMPLED_BIT | VK12.VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK12.VK_IMAGE_USAGE_TRANSFER_DST_BIT);
             this.outImage = out[0]; this.outAlloc = out[1]; this.outView = out[2];
 
             int resUsage = VK12.VK_IMAGE_USAGE_STORAGE_BIT | VK12.VK_IMAGE_USAGE_SAMPLED_BIT | VK12.VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+            long[] ds = create2DImage(stack, safeW, safeH, VK12.VK_FORMAT_R16G16B16A16_SFLOAT, resUsage);
+            this.denoiseScratchImg = ds[0]; this.denoiseScratchAlloc = ds[1]; this.denoiseScratchView = ds[2];
+
             for (int i = 0; i < 2; i++) {
                 long[] d = create2DImage(stack, safeW, safeH, VK12.VK_FORMAT_R32G32B32A32_SFLOAT, resUsage);
                 diResImg[i] = d[0]; diResAlloc[i] = d[1]; diResView[i] = d[2];
 
-                long[] gp = create2DImage(stack, safeW, safeH, VK12.VK_FORMAT_R32G32B32A32_SFLOAT, resUsage);
+                long[] gp = create2DImage(stack, safeW, safeH, VK12.VK_FORMAT_R16G16B16A16_SFLOAT, resUsage);
                 giPosImg[i] = gp[0]; giPosAlloc[i] = gp[1]; giPosView[i] = gp[2];
 
                 long[] gr = create2DImage(stack, safeW, safeH, VK12.VK_FORMAT_R16G16B16A16_SFLOAT, resUsage);
@@ -967,6 +1182,9 @@ public final class RaindioPointLightManager implements AutoCloseable {
 
                 long[] g = create2DImage(stack, safeW, safeH, VK12.VK_FORMAT_R16G16B16A16_SFLOAT, resUsage);
                 geoImg[i] = g[0]; geoAlloc[i] = g[1]; geoView[i] = g[2];
+
+                long[] dh = create2DImage(stack, safeW, safeH, VK12.VK_FORMAT_R16G16B16A16_SFLOAT, resUsage);
+                denoiseHistImg[i] = dh[0]; denoiseHistAlloc[i] = dh[1]; denoiseHistView[i] = dh[2];
             }
         }
         this.imagesTransitioned = false;
@@ -1017,12 +1235,15 @@ public final class RaindioPointLightManager implements AutoCloseable {
             long nearestSamp, long linearSamp,
             long lpvShRView, long lpvShGView, long lpvShBView, long lpvLinearSamp,
             long voxelMaskView, long subVoxelView, long voxelNearestSamp,
-            long curDiView, long curGiPosView, long curGiRadView, long curGeoView
+            long curDiView, long curGiPosView, long curGiRadView, long curGeoView,
+            long sharcBuf
     ) {
         VkDescriptorBufferInfo.Buffer uboInfo = VkDescriptorBufferInfo.calloc(1, stack)
                 .buffer(frameUbo).offset(0).range(RaindioUniformManager.FRAME_UBO_SIZE);
         VkDescriptorBufferInfo.Buffer ssboInfo = VkDescriptorBufferInfo.calloc(1, stack)
                 .buffer(ssboBuf).offset(0).range(SSBO_BYTES);
+        VkDescriptorBufferInfo.Buffer sharcInfo = VkDescriptorBufferInfo.calloc(1, stack)
+                .buffer(sharcBuf).offset(0).range(SHARC_BUFFER_BYTES);
 
         VkDescriptorImageInfo.Buffer imgs = VkDescriptorImageInfo.calloc(18, stack);
         imgs.get(0).sampler(nearestSamp).imageView(c0View).imageLayout(VK12.VK_IMAGE_LAYOUT_GENERAL);
@@ -1044,7 +1265,7 @@ public final class RaindioPointLightManager implements AutoCloseable {
         imgs.get(16).sampler(VK12.VK_NULL_HANDLE).imageView(curGiRadView).imageLayout(VK12.VK_IMAGE_LAYOUT_GENERAL);
         imgs.get(17).sampler(VK12.VK_NULL_HANDLE).imageView(curGeoView).imageLayout(VK12.VK_IMAGE_LAYOUT_GENERAL);
 
-        VkWriteDescriptorSet.Buffer writes = VkWriteDescriptorSet.calloc(20, stack);
+        VkWriteDescriptorSet.Buffer writes = VkWriteDescriptorSet.calloc(21, stack);
         writes.get(0).sType$Default().dstSet(set).dstBinding(0)
                 .descriptorType(VK12.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER).descriptorCount(1).pBufferInfo(uboInfo);
         writes.get(1).sType$Default().dstSet(set).dstBinding(1)
@@ -1059,6 +1280,22 @@ public final class RaindioPointLightManager implements AutoCloseable {
                     .descriptorType(VK12.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE).descriptorCount(1)
                     .pImageInfo(VkDescriptorImageInfo.create(imgs.address(14 + i), 1));
         }
+        writes.get(20).sType$Default().dstSet(set).dstBinding(20)
+                .descriptorType(VK12.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER).descriptorCount(1).pBufferInfo(sharcInfo);
+        VK12.vkUpdateDescriptorSets(vkDevice, writes, null);
+    }
+
+    private void updateSharcDescriptorSet(MemoryStack stack, long set, long frameUbo, long sharcBuf) {
+        VkDescriptorBufferInfo.Buffer uboInfo = VkDescriptorBufferInfo.calloc(1, stack)
+                .buffer(frameUbo).offset(0).range(RaindioUniformManager.FRAME_UBO_SIZE);
+        VkDescriptorBufferInfo.Buffer sharcInfo = VkDescriptorBufferInfo.calloc(1, stack)
+                .buffer(sharcBuf).offset(0).range(SHARC_BUFFER_BYTES);
+
+        VkWriteDescriptorSet.Buffer writes = VkWriteDescriptorSet.calloc(2, stack);
+        writes.get(0).sType$Default().dstSet(set).dstBinding(0)
+                .descriptorType(VK12.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER).descriptorCount(1).pBufferInfo(uboInfo);
+        writes.get(1).sType$Default().dstSet(set).dstBinding(1)
+                .descriptorType(VK12.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER).descriptorCount(1).pBufferInfo(sharcInfo);
         VK12.vkUpdateDescriptorSets(vkDevice, writes, null);
     }
 
@@ -1105,6 +1342,65 @@ public final class RaindioPointLightManager implements AutoCloseable {
         writes.get(15).sType$Default().dstSet(set).dstBinding(15)
                 .descriptorType(VK12.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE).descriptorCount(1)
                 .pImageInfo(VkDescriptorImageInfo.create(imgs.address(13), 1));
+        VK12.vkUpdateDescriptorSets(vkDevice, writes, null);
+    }
+
+    private void updateDenoiseTempDescriptorSet(
+            MemoryStack stack, long set, long frameUbo,
+            long rawIrrView, long prevHistView, long curGeoView, long prevGeoView, long d0View,
+            long nearestSamp, long outHistView
+    ) {
+        VkDescriptorBufferInfo.Buffer uboInfo = VkDescriptorBufferInfo.calloc(1, stack)
+                .buffer(frameUbo).offset(0).range(RaindioUniformManager.FRAME_UBO_SIZE);
+
+        long[] sampViews = { rawIrrView, prevHistView, curGeoView, prevGeoView, d0View };
+        VkDescriptorImageInfo.Buffer imgInfos = VkDescriptorImageInfo.calloc(6, stack);
+        for (int i = 0; i < 5; i++) {
+            int layout = (i == 4) ? VK12.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK12.VK_IMAGE_LAYOUT_GENERAL;
+            imgInfos.get(i).sampler(nearestSamp).imageView(sampViews[i]).imageLayout(layout);
+        }
+        imgInfos.get(5).sampler(VK12.VK_NULL_HANDLE).imageView(outHistView).imageLayout(VK12.VK_IMAGE_LAYOUT_GENERAL);
+
+        VkWriteDescriptorSet.Buffer writes = VkWriteDescriptorSet.calloc(7, stack);
+        writes.get(0).sType$Default().dstSet(set).dstBinding(0).descriptorCount(1)
+                .descriptorType(VK12.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER).pBufferInfo(uboInfo);
+        for (int i = 0; i < 5; i++) {
+            writes.get(1 + i).sType$Default().dstSet(set).dstBinding(1 + i).descriptorCount(1)
+                    .descriptorType(VK12.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
+                    .pImageInfo(VkDescriptorImageInfo.create(imgInfos.address(i), 1));
+        }
+        writes.get(6).sType$Default().dstSet(set).dstBinding(6).descriptorCount(1)
+                .descriptorType(VK12.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
+                .pImageInfo(VkDescriptorImageInfo.create(imgInfos.address(5), 1));
+
+        VK12.vkUpdateDescriptorSets(vkDevice, writes, null);
+    }
+
+    private void updateDenoiseAtrousDescriptorSet(
+            MemoryStack stack, long set, long frameUbo,
+            long inIrrView, long curGeoView, long nearestSamp, long outIrrView
+    ) {
+        VkDescriptorBufferInfo.Buffer uboInfo = VkDescriptorBufferInfo.calloc(1, stack)
+                .buffer(frameUbo).offset(0).range(RaindioUniformManager.FRAME_UBO_SIZE);
+
+        VkDescriptorImageInfo.Buffer imgInfos = VkDescriptorImageInfo.calloc(3, stack);
+        imgInfos.get(0).sampler(nearestSamp).imageView(inIrrView).imageLayout(VK12.VK_IMAGE_LAYOUT_GENERAL);
+        imgInfos.get(1).sampler(nearestSamp).imageView(curGeoView).imageLayout(VK12.VK_IMAGE_LAYOUT_GENERAL);
+        imgInfos.get(2).sampler(VK12.VK_NULL_HANDLE).imageView(outIrrView).imageLayout(VK12.VK_IMAGE_LAYOUT_GENERAL);
+
+        VkWriteDescriptorSet.Buffer writes = VkWriteDescriptorSet.calloc(4, stack);
+        writes.get(0).sType$Default().dstSet(set).dstBinding(0).descriptorCount(1)
+                .descriptorType(VK12.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER).pBufferInfo(uboInfo);
+        writes.get(1).sType$Default().dstSet(set).dstBinding(1).descriptorCount(1)
+                .descriptorType(VK12.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
+                .pImageInfo(VkDescriptorImageInfo.create(imgInfos.address(0), 1));
+        writes.get(2).sType$Default().dstSet(set).dstBinding(2).descriptorCount(1)
+                .descriptorType(VK12.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
+                .pImageInfo(VkDescriptorImageInfo.create(imgInfos.address(1), 1));
+        writes.get(3).sType$Default().dstSet(set).dstBinding(3).descriptorCount(1)
+                .descriptorType(VK12.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
+                .pImageInfo(VkDescriptorImageInfo.create(imgInfos.address(2), 1));
+
         VK12.vkUpdateDescriptorSets(vkDevice, writes, null);
     }
 
@@ -1192,11 +1488,14 @@ public final class RaindioPointLightManager implements AutoCloseable {
         if (outImage != VK12.VK_NULL_HANDLE) VK12.vkDeviceWaitIdle(vkDevice);
         destroy2DImage(outImage, outAlloc, outView);
         outImage = outView = VK12.VK_NULL_HANDLE; outAlloc = 0L;
+        destroy2DImage(denoiseScratchImg, denoiseScratchAlloc, denoiseScratchView);
+        denoiseScratchImg = denoiseScratchView = VK12.VK_NULL_HANDLE; denoiseScratchAlloc = 0L;
         for (int i = 0; i < 2; i++) {
             destroy2DImage(diResImg[i], diResAlloc[i], diResView[i]); diResImg[i] = diResView[i] = VK12.VK_NULL_HANDLE; diResAlloc[i] = 0L;
             destroy2DImage(giPosImg[i], giPosAlloc[i], giPosView[i]); giPosImg[i] = giPosView[i] = VK12.VK_NULL_HANDLE; giPosAlloc[i] = 0L;
             destroy2DImage(giRadImg[i], giRadAlloc[i], giRadView[i]); giRadImg[i] = giRadView[i] = VK12.VK_NULL_HANDLE; giRadAlloc[i] = 0L;
             destroy2DImage(geoImg[i],   geoAlloc[i],   geoView[i]);   geoImg[i]   = geoView[i]   = VK12.VK_NULL_HANDLE; geoAlloc[i]   = 0L;
+            destroy2DImage(denoiseHistImg[i], denoiseHistAlloc[i], denoiseHistView[i]); denoiseHistImg[i] = denoiseHistView[i] = VK12.VK_NULL_HANDLE; denoiseHistAlloc[i] = 0L;
         }
         imagesTransitioned = false;
         historyValid = false;
@@ -1214,19 +1513,37 @@ public final class RaindioPointLightManager implements AutoCloseable {
             VK12.vkDeviceWaitIdle(vkDevice);
             destroyOutputImages();
             for (int i = 0; i < RING_SIZE; i++) {
+                if (ssboMappedPtrs[i] != 0L && ssboAllocs[i] != 0L) {
+                    Vma.vmaUnmapMemory(vmaAllocator, ssboAllocs[i]);
+                    ssboMappedPtrs[i] = 0L;
+                }
                 if (ssboBuffers[i] != VK12.VK_NULL_HANDLE) {
                     Vma.vmaDestroyBuffer(vmaAllocator, ssboBuffers[i], ssboAllocs[i]);
                     ssboBuffers[i] = VK12.VK_NULL_HANDLE;
                     ssboAllocs[i] = 0L;
                 }
             }
-            if (temporalPipeline   != VK12.VK_NULL_HANDLE) { VK12.vkDestroyPipeline(vkDevice, temporalPipeline, null); temporalPipeline = VK12.VK_NULL_HANDLE; }
-            if (temporalPipeLayout != VK12.VK_NULL_HANDLE) { VK12.vkDestroyPipelineLayout(vkDevice, temporalPipeLayout, null); temporalPipeLayout = VK12.VK_NULL_HANDLE; }
-            if (temporalDescLayout != VK12.VK_NULL_HANDLE) { VK12.vkDestroyDescriptorSetLayout(vkDevice, temporalDescLayout, null); temporalDescLayout = VK12.VK_NULL_HANDLE; }
-            if (spatialPipeline    != VK12.VK_NULL_HANDLE) { VK12.vkDestroyPipeline(vkDevice, spatialPipeline, null); spatialPipeline = VK12.VK_NULL_HANDLE; }
-            if (spatialPipeLayout  != VK12.VK_NULL_HANDLE) { VK12.vkDestroyPipelineLayout(vkDevice, spatialPipeLayout, null); spatialPipeLayout = VK12.VK_NULL_HANDLE; }
-            if (spatialDescLayout  != VK12.VK_NULL_HANDLE) { VK12.vkDestroyDescriptorSetLayout(vkDevice, spatialDescLayout, null); spatialDescLayout = VK12.VK_NULL_HANDLE; }
-            if (descriptorPool     != VK12.VK_NULL_HANDLE) { VK12.vkDestroyDescriptorPool(vkDevice, descriptorPool, null); descriptorPool = VK12.VK_NULL_HANDLE; }
+            if (temporalPipeline      != VK12.VK_NULL_HANDLE) { VK12.vkDestroyPipeline(vkDevice, temporalPipeline, null); temporalPipeline = VK12.VK_NULL_HANDLE; }
+            if (temporalPipeLayout    != VK12.VK_NULL_HANDLE) { VK12.vkDestroyPipelineLayout(vkDevice, temporalPipeLayout, null); temporalPipeLayout = VK12.VK_NULL_HANDLE; }
+            if (temporalDescLayout    != VK12.VK_NULL_HANDLE) { VK12.vkDestroyDescriptorSetLayout(vkDevice, temporalDescLayout, null); temporalDescLayout = VK12.VK_NULL_HANDLE; }
+            if (spatialPipeline       != VK12.VK_NULL_HANDLE) { VK12.vkDestroyPipeline(vkDevice, spatialPipeline, null); spatialPipeline = VK12.VK_NULL_HANDLE; }
+            if (spatialPipeLayout     != VK12.VK_NULL_HANDLE) { VK12.vkDestroyPipelineLayout(vkDevice, spatialPipeLayout, null); spatialPipeLayout = VK12.VK_NULL_HANDLE; }
+            if (spatialDescLayout     != VK12.VK_NULL_HANDLE) { VK12.vkDestroyDescriptorSetLayout(vkDevice, spatialDescLayout, null); spatialDescLayout = VK12.VK_NULL_HANDLE; }
+            if (denoiseTempPipeline   != VK12.VK_NULL_HANDLE) { VK12.vkDestroyPipeline(vkDevice, denoiseTempPipeline, null); denoiseTempPipeline = VK12.VK_NULL_HANDLE; }
+            if (denoiseTempPipeLayout != VK12.VK_NULL_HANDLE) { VK12.vkDestroyPipelineLayout(vkDevice, denoiseTempPipeLayout, null); denoiseTempPipeLayout = VK12.VK_NULL_HANDLE; }
+            if (denoiseTempDescLayout != VK12.VK_NULL_HANDLE) { VK12.vkDestroyDescriptorSetLayout(vkDevice, denoiseTempDescLayout, null); denoiseTempDescLayout = VK12.VK_NULL_HANDLE; }
+            if (sharcBuffer != VK12.VK_NULL_HANDLE) {
+                Vma.vmaDestroyBuffer(vmaAllocator, sharcBuffer, sharcAlloc);
+                sharcBuffer = VK12.VK_NULL_HANDLE;
+                sharcAlloc = 0L;
+            }
+            if (sharcPipeline   != VK12.VK_NULL_HANDLE) { VK12.vkDestroyPipeline(vkDevice, sharcPipeline, null); sharcPipeline = VK12.VK_NULL_HANDLE; }
+            if (sharcPipeLayout != VK12.VK_NULL_HANDLE) { VK12.vkDestroyPipelineLayout(vkDevice, sharcPipeLayout, null); sharcPipeLayout = VK12.VK_NULL_HANDLE; }
+            if (sharcDescLayout != VK12.VK_NULL_HANDLE) { VK12.vkDestroyDescriptorSetLayout(vkDevice, sharcDescLayout, null); sharcDescLayout = VK12.VK_NULL_HANDLE; }
+            if (denoiseAtrousPipeline   != VK12.VK_NULL_HANDLE) { VK12.vkDestroyPipeline(vkDevice, denoiseAtrousPipeline, null); denoiseAtrousPipeline = VK12.VK_NULL_HANDLE; }
+            if (denoiseAtrousPipeLayout != VK12.VK_NULL_HANDLE) { VK12.vkDestroyPipelineLayout(vkDevice, denoiseAtrousPipeLayout, null); denoiseAtrousPipeLayout = VK12.VK_NULL_HANDLE; }
+            if (denoiseAtrousDescLayout != VK12.VK_NULL_HANDLE) { VK12.vkDestroyDescriptorSetLayout(vkDevice, denoiseAtrousDescLayout, null); denoiseAtrousDescLayout = VK12.VK_NULL_HANDLE; }
+            if (descriptorPool        != VK12.VK_NULL_HANDLE) { VK12.vkDestroyDescriptorPool(vkDevice, descriptorPool, null); descriptorPool = VK12.VK_NULL_HANDLE; }
         }
         initialized = false;
         outWidth = -1;

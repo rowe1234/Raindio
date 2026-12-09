@@ -1,0 +1,175 @@
+#version 450
+
+// ============================================================================
+// Raindio Native Vulkan Compute Shader — Spatiotemporal Irradiance Denoiser (Pass 1)
+//   - 3x3 coplanar neighborhood variance clamping eliminates bright firefly blotches
+//   - Exact motion-vector 2x2 bilateral temporal reprojection accumulates 12+ frames
+//     of clean irradiance with instant disocclusion reset and anti-ghosting bounds
+// ============================================================================
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+#include "common/raindio_uniforms.glsl"
+#include "lib/common.glsl"
+
+layout(push_constant) uniform DenoiseTemporalPush {
+    ivec4 params; // x = historyValid (0/1)
+} uPush;
+
+layout(set = 0, binding = 1) uniform sampler2D uRawIrr;
+layout(set = 0, binding = 2) uniform sampler2D uPrevHist;
+layout(set = 0, binding = 3) uniform sampler2D uCurGeo;
+layout(set = 0, binding = 4) uniform sampler2D uPrevGeo;
+layout(set = 0, binding = 5) uniform sampler2D depthtex0;
+layout(set = 0, binding = 6, rgba16f) uniform writeonly image2D uOutHist;
+
+vec3 ScreenToView(vec2 uv, float depth) {
+    vec4 ndc = vec4(uv * 2.0 - 1.0, depth, 1.0);
+    vec4 vp = gbufferProjectionInverse * ndc;
+    return vp.xyz / max(vp.w, 1e-6);
+}
+
+void main() {
+    ivec2 outSize = imageSize(uOutHist);
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    if (gid.x >= outSize.x || gid.y >= outSize.y) return;
+
+    vec4 curGeo = texelFetch(uCurGeo, gid, 0);
+    float curZ = curGeo.b;
+    if (curZ <= 0.05) {
+        imageStore(uOutHist, gid, vec4(0.0));
+        return;
+    }
+    vec3 curN = octDecode(curGeo.rg);
+
+    // 1. 3x3 Coplanar Neighborhood Variance Clamping (Firefly & Blotch Rejection)
+    vec4 rawSample = texelFetch(uRawIrr, gid, 0);
+    vec3 rawCenter = max(rawSample.rgb, vec3(0.0));
+    float curSunVis = clamp(rawSample.a, 0.0, 1.0);
+    vec3 m1 = rawCenter;
+    vec3 m2 = rawCenter * rawCenter;
+    float sunMin = curSunVis;
+    float sunMax = curSunVis;
+    float wSum = 1.0;
+
+    for (int dy = -1; dy <= 1; dy++) {
+        for (int dx = -1; dx <= 1; dx++) {
+            if (dx == 0 && dy == 0) continue;
+            ivec2 nPx = clamp(gid + ivec2(dx, dy), ivec2(0), outSize - ivec2(1));
+            vec4 nGeo = texelFetch(uCurGeo, nPx, 0);
+            float nZ = nGeo.b;
+            if (nZ <= 0.05) continue;
+            if (abs(nZ - curZ) > curZ * 0.10 + 0.14) continue;
+            vec3 nN = octDecode(nGeo.rg);
+            if (dot(curN, nN) < 0.92) continue;
+
+            vec4 nRaw = texelFetch(uRawIrr, nPx, 0);
+            vec3 nIrr = max(nRaw.rgb, vec3(0.0));
+            float nSun = clamp(nRaw.a, 0.0, 1.0);
+            m1 += nIrr;
+            m2 += nIrr * nIrr;
+            sunMin = min(sunMin, nSun);
+            sunMax = max(sunMax, nSun);
+            wSum += 1.0;
+        }
+    }
+
+    vec3 mean = m1 / wSum;
+    vec3 variance = max(m2 / wSum - mean * mean, vec3(0.0));
+    vec3 stddev = sqrt(variance);
+
+    // Gentle firefly-only clamp (preserves 100% of vivid colored point lights & GI bounce energy!)
+    vec3 curIrr = (wSum >= 3.0)
+        ? clamp(rawCenter, max(mean - stddev * 2.2, vec3(0.0)), mean + stddev * 2.2 + vec3(0.25))
+        : rawCenter;
+
+    // 2. Exact Motion-Vector Temporal Reprojection (2x2 Bilateral Tap)
+    bool historyValid = (uPush.params.x != 0);
+    vec3 camDelta = cameraPosition - previousCameraPosition;
+    bool teleported = (length(camDelta) > 10.0);
+
+    vec3 outIrr = curIrr;
+    float outSunVis = curSunVis;
+    float outHistLen = 1.0;
+
+    if (historyValid && !teleported) {
+        ivec2 gbufSize = max(textureSize(depthtex0, 0), ivec2(1));
+        ivec2 gbufPx = clamp((gid * gbufSize) / max(outSize, ivec2(1)), ivec2(0), gbufSize - ivec2(1));
+        float rawDepth = texelFetch(depthtex0, gbufPx, 0).r;
+        if (rawDepth > 1e-6) {
+            vec2 uv = (vec2(gbufPx) + 0.5) / vec2(gbufSize);
+            vec2 unjitteredUV = clamp(uv - taaJitter * 0.5, vec2(0.001), vec2(0.999));
+            vec3 viewPos = ScreenToView(unjitteredUV, rawDepth);
+            vec3 worldRel = (gbufferModelViewInverse * vec4(viewPos, 1.0)).xyz;
+            vec3 prevWorldRel = worldRel + camDelta;
+            vec4 prevViewPos = gbufferPreviousModelView * vec4(prevWorldRel, 1.0);
+
+            if (prevViewPos.z < -0.05) {
+                float expectedPrevZ = -prevViewPos.z;
+                vec4 prevClip = gbufferPreviousProjection * prevViewPos;
+                if (prevClip.w > 1e-4) {
+                    vec2 prevUV = (prevClip.xy / prevClip.w) * 0.5 + 0.5;
+                    if (prevUV.x > 0.004 && prevUV.x < 0.996 && prevUV.y > 0.004 && prevUV.y < 0.996) {
+                        vec2 prevCoordF = prevUV * vec2(outSize) - 0.5;
+                        ivec2 basePx = ivec2(floor(prevCoordF));
+                        vec2 f = clamp(prevCoordF - vec2(basePx), vec2(0.0), vec2(1.0));
+
+                        vec3 histSum = vec3(0.0);
+                        float histSunSum = 0.0;
+                        float histLenSum = 0.0;
+                        float histWSum = 0.0;
+
+                        for (int dy = 0; dy <= 1; dy++) {
+                            float wy = (dy == 0) ? (1.0 - f.y) : f.y;
+                            for (int dx = 0; dx <= 1; dx++) {
+                                float wx = (dx == 0) ? (1.0 - f.x) : f.x;
+                                ivec2 pPx = clamp(basePx + ivec2(dx, dy), ivec2(0), outSize - ivec2(1));
+                                vec4 pGeo = texelFetch(uPrevGeo, pPx, 0);
+                                float pZ = pGeo.b;
+                                if (pZ <= 0.05) continue;
+                                float relZErr = abs(pZ - expectedPrevZ) / max(expectedPrevZ, 0.25);
+                                if (relZErr > 0.075) continue;
+                                vec3 pN = octDecode(pGeo.rg);
+                                if (dot(curN, pN) < 0.90) continue;
+
+                                vec4 pHist = texelFetch(uPrevHist, pPx, 0);
+                                float pLen = floor(pHist.a);
+                                if (any(isnan(pHist)) || any(isinf(pHist)) || pLen < 0.5) continue;
+                                float pSun = clamp((pHist.a - pLen) / 0.875, 0.0, 1.0);
+
+                                float w = wx * wy;
+                                histSum += max(pHist.rgb, vec3(0.0)) * w;
+                                histSunSum += pSun * w;
+                                histLenSum += pLen * w;
+                                histWSum += w;
+                            }
+                        }
+
+                        if (histWSum > 0.05) {
+                            vec3 prevIrr = histSum / histWSum;
+                            float prevSun = histSunSum / histWSum;
+                            float prevLen = histLenSum / histWSum;
+
+                            // Balanced neighborhood bound prevents stale light trails without crushing smooth temporal convergence
+                            vec3 histMin = max(mean - stddev * 2.8 - vec3(0.08), vec3(0.0));
+                            vec3 histMax = mean + stddev * 2.8 + vec3(0.08);
+                            vec3 clampedPrev = clamp(prevIrr, histMin, histMax);
+                            float clampedPrevSun = clamp(prevSun, max(sunMin - 0.05, 0.0), min(sunMax + 0.05, 1.0));
+
+                            outHistLen = min(prevLen + 1.0, 16.0);
+                            float alpha = max(0.0625, 1.0 / outHistLen);
+                            outIrr = mix(clampedPrev, curIrr, alpha);
+                            outSunVis = mix(clampedPrevSun, curSunVis, max(0.14, alpha));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (any(isnan(outIrr)) || any(isinf(outIrr))) outIrr = vec3(0.0);
+    // Pack integer history length [1..16] + continuous temporally-filtered outSunVis [0..0.875] into FP16 alpha
+    float hInt = clamp(floor(outHistLen + 0.5), 1.0, 16.0);
+    float packedA = hInt + clamp(outSunVis, 0.0, 1.0) * 0.875;
+    imageStore(uOutHist, gid, vec4(clamp(outIrr, vec3(0.0), vec3(24.0)), packedA));
+}

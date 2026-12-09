@@ -86,21 +86,23 @@ import org.lwjgl.vulkan.VkShaderModuleCreateInfo;
 import org.lwjgl.vulkan.VkWriteDescriptorSet;
 
 /**
- * Phase 2 Native Vulkan 64x64x64 Toroidal Voxel Mask + L1 SH-LPV 3D Color Light Propagation Manager:
- * - Maintains a 64x64x64 toroidal voxel mask (R8_UINT: 0=air, 1=opaque blocker, 2..17=stained glass)
- *   and emissive injection volume (RGBA8_UNORM) centered on the player, updated incrementally by
- *   newly entered slices + a 5x5x5 instant local cube around the player.
- * - Ping-pongs 3x RGBA16F 3D textures (shR, shG, shB) through compute/lpv_propagate.comp (2 rounds/frame).
- * - Exposes the latest shR/shG/shB 3D views + linear-repeat 3D sampler for point_lights.comp.
+ * Phase 2 Native Vulkan 128x64x128 Toroidal Voxel Mask + L1 SH-LPV 3D Color Light Propagation Manager:
+ * - Maintains a 128x64x128 toroidal voxel mask (R8_UINT: 0=air, 1=opaque blocker, 2..17=stained glass)
+ *   and emissive injection volume (RGBA8_UNORM) centered on the player (+-64m XZ, +-32m Y), updated
+ *   incrementally by newly entered slices + a 7x7x7 instant local cube around the player.
+ * - Ping-pongs 3x RGBA16F 3D textures (shR, shG, shB) through compute/lpv_propagate.comp.
+ * - Exposes the latest shR/shG/shB 3D views + linear-repeat 3D sampler for GI & lighting passes.
  */
 public final class RaindioLpvManager implements AutoCloseable {
     private static final String LPV_SPV = "/assets/raindio/shaders/spirv/compute/lpv_propagate.comp.spv";
-    public static final int GRID_SIZE = 64;
-    private static final int GRID_MASK = GRID_SIZE - 1;
-    private static final int VOXEL_COUNT = GRID_SIZE * GRID_SIZE * GRID_SIZE; // 262,144
-    private static final int MASK_BYTES = VOXEL_COUNT;                        // 256 KB (R8_UINT)
-    private static final int EMISSIVE_BYTES = VOXEL_COUNT * 4;                // 1 MB (RGBA8_UNORM)
-    private static final int SUBVOXEL_BYTES = VOXEL_COUNT * 8;                // 2 MB (R32G32_UINT, 4x4x4 = 64 bits/block)
+    public static final int GRID_XZ = 128;
+    public static final int GRID_Y = 64;
+    private static final int GRID_XZ_MASK = GRID_XZ - 1;
+    private static final int GRID_Y_MASK = GRID_Y - 1;
+    private static final int VOXEL_COUNT = GRID_XZ * GRID_Y * GRID_XZ;        // 1,048,576
+    private static final int MASK_BYTES = VOXEL_COUNT;                        // 1 MB (R8_UINT)
+    private static final int EMISSIVE_BYTES = VOXEL_COUNT * 4;                // 4 MB (RGBA8_UNORM)
+    private static final int SUBVOXEL_BYTES = VOXEL_COUNT * 8;                // 8 MB (R32G32_UINT, 4x4x4 = 64 bits/block)
     private static final int FAR_XZ = 128;
     private static final int FAR_Y = 64;
     private static final int FAR_XZ_MASK = FAR_XZ - 1;
@@ -137,6 +139,8 @@ public final class RaindioLpvManager implements AutoCloseable {
     private int farOriginY = Integer.MIN_VALUE;
     private int farOriginZ = Integer.MIN_VALUE;
     private int farRefreshCursor = 0;
+    private int farTickCounter = 0;
+    private boolean farForceUpload = true;
     private boolean maskDirty = false;
     private boolean emissiveDirty = false;
     private boolean subVoxelDirty = false;
@@ -146,6 +150,14 @@ public final class RaindioLpvManager implements AutoCloseable {
     private boolean paletteLutDirty = false;
     private boolean hasStaleWrapFlags = false;
     private boolean needsShClear = true;
+    // Zero-allocation toroidal dirty sub-box tracking (avoids uploading 15MB full volumes on 1-block steps)
+    private static final int MAX_DIRTY_BOXES = 32;
+    private final int[] dirtyBoxes = new int[MAX_DIRTY_BOXES * 6]; // (x, y, z, w, h, d)
+    private int dirtyBoxCount = 0;
+    private boolean fullUploadRequired = true;
+    private final int[] staleWrapBoxes = new int[MAX_DIRTY_BOXES * 6];
+    private int staleWrapBoxCount = 0;
+    private boolean staleWrapFull = false;
     private int heldVoxelX = Integer.MIN_VALUE;
     private int heldVoxelY = Integer.MIN_VALUE;
     private int heldVoxelZ = Integer.MIN_VALUE;
@@ -248,16 +260,50 @@ public final class RaindioLpvManager implements AutoCloseable {
         this.curPlColorMode = targetColorMode;
         this.curPlTint = (config != null) ? config.pointLightTintRgb() : new float[] { 1.0f, 1.0f, 1.0f };
 
-        // Only clear previous frame's bit-7 stale-wrap flags if a wrap actually occurred last frame
+        // Clear previous frame's bit-7 stale-wrap flags ONLY inside the exact wrapped slices (128x faster than full-array scan)
         if (hasStaleWrapFlags) {
-            for (int i = 0; i < MASK_BYTES; i++) {
-                byte oldVal = cpuMask[i];
-                byte cleared = (byte) (oldVal & 0x7F);
-                if (oldVal != cleared) {
-                    cpuMask[i] = cleared;
-                    maskDirty = true;
+            if (staleWrapFull) {
+                for (int i = 0; i < MASK_BYTES; i++) {
+                    byte oldVal = cpuMask[i];
+                    byte cleared = (byte) (oldVal & 0x7F);
+                    if (oldVal != cleared) {
+                        cpuMask[i] = cleared;
+                        maskDirty = true;
+                    }
+                }
+                fullUploadRequired = true;
+                staleWrapFull = false;
+            } else {
+                for (int b = 0; b < staleWrapBoxCount; b++) {
+                    int base = b * 6;
+                    int x0 = staleWrapBoxes[base];
+                    int y0 = staleWrapBoxes[base + 1];
+                    int z0 = staleWrapBoxes[base + 2];
+                    int w = staleWrapBoxes[base + 3];
+                    int h = staleWrapBoxes[base + 4];
+                    int d = staleWrapBoxes[base + 5];
+                    boolean boxChanged = false;
+                    for (int dz = 0; dz < d; dz++) {
+                        int tz = z0 + dz;
+                        for (int dy = 0; dy < h; dy++) {
+                            int row = (tz * GRID_Y + (y0 + dy)) * GRID_XZ + x0;
+                            for (int dx = 0; dx < w; dx++) {
+                                byte oldVal = cpuMask[row + dx];
+                                byte cleared = (byte) (oldVal & 0x7F);
+                                if (oldVal != cleared) {
+                                    cpuMask[row + dx] = cleared;
+                                    boxChanged = true;
+                                }
+                            }
+                        }
+                    }
+                    if (boxChanged) {
+                        maskDirty = true;
+                        recordDirtyToroidalBox(x0, y0, z0, w, h, d);
+                    }
                 }
             }
+            staleWrapBoxCount = 0;
             hasStaleWrapFlags = false;
         }
 
@@ -275,9 +321,9 @@ public final class RaindioLpvManager implements AutoCloseable {
         }
         this.heldVoxelSpec = hSpec;
 
-        int newOriginX = px - (GRID_SIZE / 2);
-        int newOriginY = py - (GRID_SIZE / 2);
-        int newOriginZ = pz - (GRID_SIZE / 2);
+        int newOriginX = px - (GRID_XZ / 2);
+        int newOriginY = py - (GRID_Y / 2);
+        int newOriginZ = pz - (GRID_XZ / 2);
 
         boolean fullRebuild = (level != lastLevel)
                 || lightSettingChanged
@@ -297,50 +343,135 @@ public final class RaindioLpvManager implements AutoCloseable {
             this.originX = newOriginX;
             this.originY = newOriginY;
             this.originZ = newOriginZ;
-            scanBox(level, originX, originY, originZ, originX + GRID_SIZE, originY + GRID_SIZE, originZ + GRID_SIZE, true);
+            scanBox(level, originX, originY, originZ, originX + GRID_XZ, originY + GRID_Y, originZ + GRID_XZ, true);
             this.hasStaleWrapFlags = true;
+            this.staleWrapFull = true;
+            this.staleWrapBoxCount = 0;
+            this.fullUploadRequired = true;
+            this.dirtyBoxCount = 0;
             this.maskDirty = true;
             this.emissiveDirty = true;
             this.subVoxelDirty = true;
             this.voxelPaletteDirty = true;
             this.needsShClear = true;
+            this.farForceUpload = true;
             updateFarVoxels(level, px, py, pz, true);
             return;
         }
 
-        // Incremental toroidal slab updates when player crosses integer block boundaries
+        // Time-sliced single-axis toroidal slab update (at most 1 slice of 1 axis per frame):
+        // Eliminates diagonal 16,384-block + 32,768-far-tap render-thread spikes while moving/sprinting!
         int dx = newOriginX - originX;
         int dy = newOriginY - originY;
         int dz = newOriginZ - originZ;
+        boolean scannedLod0Slab = false;
 
-        if (dx != 0) {
-            int x0 = dx > 0 ? (originX + GRID_SIZE) : newOriginX;
-            int x1 = dx > 0 ? (newOriginX + GRID_SIZE) : originX;
-            scanBox(level, x0, newOriginY, newOriginZ, x1, newOriginY + GRID_SIZE, newOriginZ + GRID_SIZE, true);
+        int adx = Math.abs(dx), ady = Math.abs(dy), adz = Math.abs(dz);
+        if (adx > 0 || ady > 0 || adz > 0) {
+            if (adx >= adz && adx >= ady) {
+                int step = Integer.signum(dx);
+                int nextX = originX + step;
+                int x0 = step > 0 ? (originX + GRID_XZ) : nextX;
+                int x1 = x0 + 1;
+                scanBox(level, x0, originY, originZ, x1, originY + GRID_Y, originZ + GRID_XZ, true);
+                recordDirtyWorldBox(x0, originY, originZ, x1, originY + GRID_Y, originZ + GRID_XZ, true);
+                this.originX = nextX;
+            } else if (adz >= ady) {
+                int step = Integer.signum(dz);
+                int nextZ = originZ + step;
+                int z0 = step > 0 ? (originZ + GRID_XZ) : nextZ;
+                int z1 = z0 + 1;
+                scanBox(level, originX, originY, z0, originX + GRID_XZ, originY + GRID_Y, z1, true);
+                recordDirtyWorldBox(originX, originY, z0, originX + GRID_XZ, originY + GRID_Y, z1, true);
+                this.originZ = nextZ;
+            } else {
+                int step = Integer.signum(dy);
+                int nextY = originY + step;
+                int y0 = step > 0 ? (originY + GRID_Y) : nextY;
+                int y1 = y0 + 1;
+                scanBox(level, originX, y0, originZ, originX + GRID_XZ, y1, originZ + GRID_XZ, true);
+                recordDirtyWorldBox(originX, y0, originZ, originX + GRID_XZ, y1, originZ + GRID_XZ, true);
+                this.originY = nextY;
+            }
             this.hasStaleWrapFlags = true;
+            scannedLod0Slab = true;
         }
-        if (dy != 0) {
-            int y0 = dy > 0 ? (originY + GRID_SIZE) : newOriginY;
-            int y1 = dy > 0 ? (newOriginY + GRID_SIZE) : originY;
-            scanBox(level, newOriginX, y0, newOriginZ, newOriginX + GRID_SIZE, y1, newOriginZ + GRID_SIZE, true);
-            this.hasStaleWrapFlags = true;
-        }
-        if (dz != 0) {
-            int z0 = dz > 0 ? (originZ + GRID_SIZE) : newOriginZ;
-            int z1 = dz > 0 ? (newOriginZ + GRID_SIZE) : originZ;
-            scanBox(level, newOriginX, newOriginY, z0, newOriginX + GRID_SIZE, newOriginY + GRID_SIZE, z1, true);
-            this.hasStaleWrapFlags = true;
-        }
-
-        this.originX = newOriginX;
-        this.originY = newOriginY;
-        this.originZ = newOriginZ;
 
         // Refresh a tiny 7x7x7 cube around the player every frame (343 blocks) so placing/breaking
         // walls, stained glass, torches, or sea lanterns reflects in LPV immediately —
-        // only uploading 3D textures to VRAM if at least one byte actually changed!
+        // only uploading the tiny dirty sub-box if at least one byte actually changed!
+        boolean prevAnyDirty = maskDirty || emissiveDirty || subVoxelDirty || voxelPaletteDirty;
+        boolean prevMask = maskDirty, prevEm = emissiveDirty, prevSub = subVoxelDirty, prevPal = voxelPaletteDirty;
         scanBox(level, px - 3, py - 3, pz - 3, px + 4, py + 4, pz + 4, false);
-        updateFarVoxels(level, px, py, pz, false);
+        boolean localChanged = (!prevMask && maskDirty) || (!prevEm && emissiveDirty)
+                || (!prevSub && subVoxelDirty) || (!prevPal && voxelPaletteDirty) || prevAnyDirty;
+        if (localChanged) {
+            recordDirtyWorldBox(px - 3, py - 3, pz - 3, px + 4, py + 4, pz + 4, false);
+        }
+        // Never stack LOD 1 far-voxel scanning onto a frame that already scanned an LOD 0 slab!
+        if (!scannedLod0Slab) {
+            updateFarVoxels(level, px, py, pz, false);
+        }
+    }
+
+    private void recordDirtyWorldBox(int wx0, int wy0, int wz0, int wx1, int wy1, int wz1, boolean isWrap) {
+        if (fullUploadRequired) return;
+        int w = wx1 - wx0;
+        int h = wy1 - wy0;
+        int d = wz1 - wz0;
+        if (w <= 0 || h <= 0 || d <= 0) return;
+        if (w >= GRID_XZ && h >= GRID_Y && d >= GRID_XZ) {
+            fullUploadRequired = true;
+            if (isWrap) staleWrapFull = true;
+            return;
+        }
+        int tx0 = wx0 & GRID_XZ_MASK;
+        int ty0 = wy0 & GRID_Y_MASK;
+        int tz0 = wz0 & GRID_XZ_MASK;
+        int xSegs = (tx0 + w <= GRID_XZ) ? 1 : 2;
+        int ySegs = (ty0 + h <= GRID_Y) ? 1 : 2;
+        int zSegs = (tz0 + d <= GRID_XZ) ? 1 : 2;
+        for (int zs = 0; zs < zSegs; zs++) {
+            int bz = (zs == 0) ? tz0 : 0;
+            int bd = (zs == 0) ? Math.min(d, GRID_XZ - tz0) : (d - (GRID_XZ - tz0));
+            for (int ys = 0; ys < ySegs; ys++) {
+                int by = (ys == 0) ? ty0 : 0;
+                int bh = (ys == 0) ? Math.min(h, GRID_Y - ty0) : (h - (GRID_Y - ty0));
+                for (int xs = 0; xs < xSegs; xs++) {
+                    int bx = (xs == 0) ? tx0 : 0;
+                    int bw = (xs == 0) ? Math.min(w, GRID_XZ - tx0) : (w - (GRID_XZ - tx0));
+                    recordDirtyToroidalBox(bx, by, bz, bw, bh, bd);
+                    if (isWrap) {
+                        if (staleWrapBoxCount < MAX_DIRTY_BOXES) {
+                            int sb = staleWrapBoxCount++ * 6;
+                            staleWrapBoxes[sb] = bx;
+                            staleWrapBoxes[sb + 1] = by;
+                            staleWrapBoxes[sb + 2] = bz;
+                            staleWrapBoxes[sb + 3] = bw;
+                            staleWrapBoxes[sb + 4] = bh;
+                            staleWrapBoxes[sb + 5] = bd;
+                        } else {
+                            staleWrapFull = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private void recordDirtyToroidalBox(int x, int y, int z, int w, int h, int d) {
+        if (fullUploadRequired) return;
+        if (dirtyBoxCount >= MAX_DIRTY_BOXES) {
+            fullUploadRequired = true;
+            return;
+        }
+        int base = dirtyBoxCount++ * 6;
+        dirtyBoxes[base] = x;
+        dirtyBoxes[base + 1] = y;
+        dirtyBoxes[base + 2] = z;
+        dirtyBoxes[base + 3] = w;
+        dirtyBoxes[base + 4] = h;
+        dirtyBoxes[base + 5] = d;
     }
 
     /**
@@ -364,31 +495,37 @@ public final class RaindioLpvManager implements AutoCloseable {
             this.farVoxelDirty = true;
             return;
         }
+        // Single-axis time-sliced far clipmap update (eliminates multi-axis movement spikes)
         int dx = newFarX - farOriginX;
         int dy = newFarY - farOriginY;
         int dz = newFarZ - farOriginZ;
-        if (dx != 0) {
-            int x0 = dx > 0 ? (farOriginX + FAR_XZ) : newFarX;
-            int x1 = dx > 0 ? (newFarX + FAR_XZ) : farOriginX;
-            scanFarBox(level, x0, newFarY, newFarZ, x1, newFarY + FAR_Y, newFarZ + FAR_XZ);
+        int adx = Math.abs(dx), ady = Math.abs(dy), adz = Math.abs(dz);
+        if (adx > 0 || ady > 0 || adz > 0) {
+            if (adx >= adz && adx >= ady) {
+                int step = Integer.signum(dx);
+                int nextX = farOriginX + step;
+                int x0 = step > 0 ? (farOriginX + FAR_XZ) : nextX;
+                scanFarBox(level, x0, farOriginY, farOriginZ, x0 + 1, farOriginY + FAR_Y, farOriginZ + FAR_XZ);
+                this.farOriginX = nextX;
+            } else if (adz >= ady) {
+                int step = Integer.signum(dz);
+                int nextZ = farOriginZ + step;
+                int z0 = step > 0 ? (farOriginZ + FAR_XZ) : nextZ;
+                scanFarBox(level, farOriginX, farOriginY, z0, farOriginX + FAR_XZ, farOriginY + FAR_Y, z0 + 1);
+                this.farOriginZ = nextZ;
+            } else {
+                int step = Integer.signum(dy);
+                int nextY = farOriginY + step;
+                int y0 = step > 0 ? (farOriginY + FAR_Y) : nextY;
+                scanFarBox(level, farOriginX, y0, farOriginZ, farOriginX + FAR_XZ, y0 + 1, farOriginZ + FAR_XZ);
+                this.farOriginY = nextY;
+            }
+            return;
         }
-        if (dy != 0) {
-            int y0 = dy > 0 ? (farOriginY + FAR_Y) : newFarY;
-            int y1 = dy > 0 ? (newFarY + FAR_Y) : farOriginY;
-            scanFarBox(level, newFarX, y0, newFarZ, newFarX + FAR_XZ, y1, newFarZ + FAR_XZ);
-        }
-        if (dz != 0) {
-            int z0 = dz > 0 ? (farOriginZ + FAR_XZ) : newFarZ;
-            int z1 = dz > 0 ? (newFarZ + FAR_XZ) : farOriginZ;
-            scanFarBox(level, newFarX, newFarY, z0, newFarX + FAR_XZ, newFarY + FAR_Y, z1);
-        }
-        this.farOriginX = newFarX;
-        this.farOriginY = newFarY;
-        this.farOriginZ = newFarZ;
 
-        // Rolling background refresh (3 chunk columns/frame across the 16x16 far chunk grid) so newly
-        // streamed-in distant chunks are always populated in uFarVoxelTex with zero chunk-boundary cutoffs.
-        for (int k = 0; k < 3; k++) {
+        // Rolling background refresh throttled to 1 far chunk column every 4 frames
+        farTickCounter++;
+        if ((farTickCounter & 3) == 0) {
             int cIdx = (farRefreshCursor++) & 255;
             int lx = (cIdx & 15) << 3;
             int lz = ((cIdx >> 4) & 15) << 3;
@@ -484,7 +621,8 @@ public final class RaindioLpvManager implements AutoCloseable {
     private void sampleFarMacroCell(LevelChunkSection sec, int bx, int by, int bz, int idx) {
         byte outR = 0, outG = 0, outB = 0, outA = 0;
         short outPal = 0;
-        for (int t = 0; t < 4; t++) {
+        // 2 diagonal taps per 2m macro-cell (2x faster CPU scan while catching terrain & canopies)
+        for (int t = 0; t < 2; t++) {
             BlockState st = sec.getBlockState(bx + FAR_TAP_X[t], by + FAR_TAP_Y[t], bz + FAR_TAP_Z[t]);
             if (st.isAir() || !st.getFluidState().isEmpty()) continue;
             Block b = st.getBlock();
@@ -689,14 +827,14 @@ public final class RaindioLpvManager implements AutoCloseable {
                     }
 
                     for (int wy = yStart; wy < yEnd; wy++) {
-                        int ty = wy & GRID_MASK;
+                        int ty = wy & GRID_Y_MASK;
                         int ly = wy & 15;
                         for (int wz = zStart; wz < zEnd; wz++) {
-                            int tz = wz & GRID_MASK;
+                            int tz = wz & GRID_XZ_MASK;
                             int lz = wz & 15;
-                            int rowOffset = (tz * GRID_SIZE + ty) * GRID_SIZE;
+                            int rowOffset = (tz * GRID_Y + ty) * GRID_XZ;
                             for (int wx = xStart; wx < xEnd; wx++) {
-                                int tx = wx & GRID_MASK;
+                                int tx = wx & GRID_XZ_MASK;
                                 int idx = rowOffset + tx;
                                 BlockState state = sec.getBlockState(wx & 15, ly, lz);
                                 writeVoxel(level, wx, wy, wz, idx, state, markStaleWrap);
@@ -711,12 +849,12 @@ public final class RaindioLpvManager implements AutoCloseable {
     private void clearAirBox(int xStart, int yStart, int zStart, int xEnd, int yEnd, int zEnd, boolean markStaleWrap) {
         byte airMask = markStaleWrap ? (byte) 0x80 : 0;
         for (int wy = yStart; wy < yEnd; wy++) {
-            int ty = wy & GRID_MASK;
+            int ty = wy & GRID_Y_MASK;
             for (int wz = zStart; wz < zEnd; wz++) {
-                int tz = wz & GRID_MASK;
-                int rowOffset = (tz * GRID_SIZE + ty) * GRID_SIZE;
+                int tz = wz & GRID_XZ_MASK;
+                int rowOffset = (tz * GRID_Y + ty) * GRID_XZ;
                 for (int wx = xStart; wx < xEnd; wx++) {
-                    int idx = rowOffset + (wx & GRID_MASK);
+                    int idx = rowOffset + (wx & GRID_XZ_MASK);
                     if (cpuMask[idx] != airMask) {
                         cpuMask[idx] = airMask;
                         maskDirty = true;
@@ -768,6 +906,12 @@ public final class RaindioLpvManager implements AutoCloseable {
         } else if (b instanceof StainedGlassPaneBlock sgpb) {
             DyeColor color = sgpb.getColor();
             maskVal = (byte) (2 + color.ordinal());
+        } else if (b == Blocks.TINTED_GLASS) {
+            // Tinted glass specifically blocks light in Minecraft
+            maskVal = 1;
+        } else if (b == Blocks.GLASS || b == Blocks.GLASS_PANE) {
+            // Clear glass blocks & clear glass panes (IronBarsBlock) must pass 100% of sunlight, point lights & GI!
+            maskVal = 0;
         } else if (emission > 0) {
             // Any emissive block (including solid glowstone, sea lantern, redstone lamp, froglight, magma)
             // must never self-occlude as mask == 1 so LPV injection and direct point lights pass cleanly.
@@ -879,10 +1023,12 @@ public final class RaindioLpvManager implements AutoCloseable {
             cpuEmissive[eOff + 3] = emA;
             emissiveDirty = true;
         }
-        short palId = (maskVal == 1 || maskVal == 18 || maskVal == 19) ? resolveBlockPaletteId(state) : 0;
-        if (cpuVoxelPalette[idx] != palId) {
-            cpuVoxelPalette[idx] = palId;
-            voxelPaletteDirty = true;
+        if (!skipFarSoftwareVoxels) {
+            short palId = (maskVal == 1 || maskVal == 18 || maskVal == 19) ? resolveBlockPaletteId(state) : 0;
+            if (cpuVoxelPalette[idx] != palId) {
+                cpuVoxelPalette[idx] = palId;
+                voxelPaletteDirty = true;
+            }
         }
     }
 
@@ -996,6 +1142,7 @@ public final class RaindioLpvManager implements AutoCloseable {
         try (MemoryStack stack = MemoryStack.stackPush()) {
             // 0. Transition 3D images from UNDEFINED -> GENERAL once AND explicitly zero-clear VRAM
             //    (critical on Windows NVIDIA where newly allocated VRAM is uninitialized and may contain NaN/Inf)
+            boolean burstWarmup = needsShClear || !imagesTransitioned;
             if (!imagesTransitioned) {
                 clearAndInit3DColor(cmd, stack, maskImage, true);
                 clearAndInit3DColor(cmd, stack, emImage, false);
@@ -1021,40 +1168,67 @@ public final class RaindioLpvManager implements AutoCloseable {
 
             VulkanCommandEncoder.memoryBarrier(cmd, stack);
 
-            // 1. Upload only the textures that actually changed this frame
+            // 1. Upload only changed 3D sub-boxes (or full volume on teleport/load) — eliminates 21MB/step stutters!
+            boolean useSubBoxes = !fullUploadRequired && dirtyBoxCount > 0;
             if (maskDirty) {
-                upload3D(cmd, stack, maskStagingBufs[slot], maskStagingAllocs[slot], cpuMask, maskImage);
+                if (useSubBoxes) {
+                    upload3DBytesRegions(cmd, stack, maskStagingBufs[slot], maskStagingAllocs[slot], cpuMask, 1, maskImage);
+                } else {
+                    upload3D(cmd, stack, maskStagingBufs[slot], maskStagingAllocs[slot], cpuMask, maskImage);
+                }
                 maskDirty = false;
             }
             if (emissiveDirty) {
-                upload3D(cmd, stack, emStagingBufs[slot], emStagingAllocs[slot], cpuEmissive, emImage);
+                if (useSubBoxes) {
+                    upload3DBytesRegions(cmd, stack, emStagingBufs[slot], emStagingAllocs[slot], cpuEmissive, 4, emImage);
+                } else {
+                    upload3D(cmd, stack, emStagingBufs[slot], emStagingAllocs[slot], cpuEmissive, emImage);
+                }
                 emissiveDirty = false;
             }
             if (subVoxelDirty) {
-                upload3DInts(cmd, stack, subVoxelStagingBufs[slot], subVoxelStagingAllocs[slot], cpuSubVoxel, subVoxelImage);
+                if (useSubBoxes) {
+                    upload3DIntsRegions(cmd, stack, subVoxelStagingBufs[slot], subVoxelStagingAllocs[slot], cpuSubVoxel, subVoxelImage);
+                } else {
+                    upload3DInts(cmd, stack, subVoxelStagingBufs[slot], subVoxelStagingAllocs[slot], cpuSubVoxel, subVoxelImage);
+                }
                 subVoxelDirty = false;
             }
-            if (farVoxelDirty) {
-                upload3D(cmd, stack, farVoxelStagingBufs[slot], farVoxelStagingAllocs[slot], cpuFarVoxel, farVoxelImage, FAR_XZ, FAR_Y, FAR_XZ);
-                farVoxelDirty = false;
+            if (voxelPaletteDirty && !skipFarSoftwareVoxels) {
+                if (useSubBoxes) {
+                    upload3DShortsRegions(cmd, stack, voxelPaletteStagingBufs[slot], voxelPaletteStagingAllocs[slot], cpuVoxelPalette, voxelPaletteImage);
+                } else {
+                    upload3DShorts(cmd, stack, voxelPaletteStagingBufs[slot], voxelPaletteStagingAllocs[slot], cpuVoxelPalette, voxelPaletteImage, GRID_XZ, GRID_Y, GRID_XZ);
+                }
+                voxelPaletteDirty = false;
             }
-            if (paletteLutDirty) {
+            dirtyBoxCount = 0;
+            fullUploadRequired = false;
+
+            if (paletteLutDirty && !skipFarSoftwareVoxels) {
                 upload2DFloats(cmd, stack, paletteLutStagingBufs[slot], paletteLutStagingAllocs[slot], cpuPaletteLut, paletteLutImage, PALETTE_MAX, 3);
                 paletteLutDirty = false;
             }
-            if (voxelPaletteDirty) {
-                upload3DShorts(cmd, stack, voxelPaletteStagingBufs[slot], voxelPaletteStagingAllocs[slot], cpuVoxelPalette, voxelPaletteImage, GRID_SIZE, GRID_SIZE, GRID_SIZE);
-                voxelPaletteDirty = false;
-            }
-            if (farPaletteDirty) {
-                upload3DShorts(cmd, stack, farPaletteStagingBufs[slot], farPaletteStagingAllocs[slot], cpuFarPalette, farPaletteImage, FAR_XZ, FAR_Y, FAR_XZ);
-                farPaletteDirty = false;
+            boolean allowFarUpload = farForceUpload || ((farTickCounter & 15) == 0);
+            if (allowFarUpload && !skipFarSoftwareVoxels) {
+                if (farVoxelDirty) {
+                    upload3D(cmd, stack, farVoxelStagingBufs[slot], farVoxelStagingAllocs[slot], cpuFarVoxel, farVoxelImage, FAR_XZ, FAR_Y, FAR_XZ);
+                    farVoxelDirty = false;
+                }
+                if (farPaletteDirty) {
+                    upload3DShorts(cmd, stack, farPaletteStagingBufs[slot], farPaletteStagingAllocs[slot], cpuFarPalette, farPaletteImage, FAR_XZ, FAR_Y, FAR_XZ);
+                    farPaletteDirty = false;
+                }
+                farForceUpload = false;
             }
 
-            // 2. Run 1..4 rounds of 6-neighbor unified L1 SH-LPV propagation (ping-pong A <-> B)
-            int steps = Math.max(1, Math.min(MAX_PROPAGATION_STEPS, stepsPerFrame));
+            // 2. Temporally amortized 6-neighbor unified L1 SH-LPV propagation (ping-pong A <-> B):
+            //    Steady-state runs 1..2 steps/frame (4x lower 3D bandwidth); bursts to 4 steps only on teleport/load.
+            int targetSteps = burstWarmup ? Math.max(stepsPerFrame, 4) : stepsPerFrame;
+            int steps = Math.max(1, Math.min(MAX_PROPAGATION_STEPS, targetSteps));
             VK12.vkCmdBindPipeline(cmd, VK12.VK_PIPELINE_BIND_POINT_COMPUTE, computePipeline);
-            int groups = GRID_SIZE / 4; // 16x16x16 workgroups
+            int groupsXZ = GRID_XZ / 8; // 16x16x16 workgroups (8x4x8 = 256 threads/group)
+            int groupsY  = GRID_Y / 4;
             IntBuffer pushBuf = stack.mallocInt(4);
             int safeOriginX = (originX == Integer.MIN_VALUE) ? 0 : originX;
             int safeOriginY = (originY == Integer.MIN_VALUE) ? 0 : originY;
@@ -1073,7 +1247,7 @@ public final class RaindioLpvManager implements AutoCloseable {
                 VK12.vkCmdPushConstants(cmd, pipelineLayout, VK12.VK_SHADER_STAGE_COMPUTE_BIT, 0, pushBuf);
                 VK12.vkCmdBindDescriptorSets(cmd, VK12.VK_PIPELINE_BIND_POINT_COMPUTE,
                         pipelineLayout, 0, stack.longs(descSet), null);
-                VK12.vkCmdDispatch(cmd, groups, groups, groups);
+                VK12.vkCmdDispatch(cmd, groupsXZ, groupsY, groupsXZ);
 
                 // Barrier between propagation iterations (and before point_lights.comp reads final SH)
                 transition3D(cmd, stack, shRImg[dstIdx], VK12.VK_IMAGE_LAYOUT_GENERAL, VK12.VK_IMAGE_LAYOUT_GENERAL,
@@ -1094,11 +1268,181 @@ public final class RaindioLpvManager implements AutoCloseable {
         return true;
     }
 
+    private void upload3DBytesRegions(
+            VkCommandBuffer cmd, MemoryStack stack,
+            long stagingBuf, long stagingAlloc, byte[] srcBytes, int bytesPerVoxel, long dstImage
+    ) {
+        int totalBytes = 0;
+        for (int b = 0; b < dirtyBoxCount; b++) {
+            int base = b * 6;
+            int voxels = dirtyBoxes[base + 3] * dirtyBoxes[base + 4] * dirtyBoxes[base + 5];
+            totalBytes = (totalBytes + 15) & ~15;
+            totalBytes += voxels * bytesPerVoxel;
+        }
+        if (totalBytes <= 0 || totalBytes > srcBytes.length) {
+            upload3D(cmd, stack, stagingBuf, stagingAlloc, srcBytes, dstImage);
+            return;
+        }
+
+        PointerBuffer pMapped = stack.mallocPointer(1);
+        checkVk(Vma.vmaMapMemory(vmaAllocator, stagingAlloc, pMapped), "vmaMapMemory(LPV3DSubBytes)");
+        ByteBuffer dst = MemoryUtil.memByteBuffer(pMapped.get(0), totalBytes);
+        VkBufferImageCopy.Buffer regions = VkBufferImageCopy.calloc(dirtyBoxCount, stack);
+
+        int byteOff = 0;
+        for (int b = 0; b < dirtyBoxCount; b++) {
+            byteOff = (byteOff + 15) & ~15;
+            int base = b * 6;
+            int x0 = dirtyBoxes[base], y0 = dirtyBoxes[base + 1], z0 = dirtyBoxes[base + 2];
+            int w = dirtyBoxes[base + 3], h = dirtyBoxes[base + 4], d = dirtyBoxes[base + 5];
+            int rowBytes = w * bytesPerVoxel;
+
+            dst.position(byteOff);
+            for (int dz = 0; dz < d; dz++) {
+                int tz = z0 + dz;
+                for (int dy = 0; dy < h; dy++) {
+                    int srcOff = ((tz * GRID_Y + (y0 + dy)) * GRID_XZ + x0) * bytesPerVoxel;
+                    dst.put(srcBytes, srcOff, rowBytes);
+                }
+            }
+
+            VkBufferImageCopy r = regions.get(b);
+            r.bufferOffset(byteOff).bufferRowLength(0).bufferImageHeight(0);
+            r.imageSubresource().aspectMask(VK12.VK_IMAGE_ASPECT_COLOR_BIT).mipLevel(0).baseArrayLayer(0).layerCount(1);
+            r.imageOffset().set(x0, y0, z0);
+            r.imageExtent().set(w, h, d);
+            byteOff += w * h * d * bytesPerVoxel;
+        }
+        Vma.vmaFlushAllocation(vmaAllocator, stagingAlloc, 0, totalBytes);
+        Vma.vmaUnmapMemory(vmaAllocator, stagingAlloc);
+
+        transition3D(cmd, stack, dstImage, VK12.VK_IMAGE_LAYOUT_GENERAL, VK12.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                VK12.VK_ACCESS_SHADER_READ_BIT, VK12.VK_ACCESS_TRANSFER_WRITE_BIT,
+                VK12.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK12.VK_PIPELINE_STAGE_TRANSFER_BIT);
+        VK12.vkCmdCopyBufferToImage(cmd, stagingBuf, dstImage, VK12.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, regions);
+        transition3D(cmd, stack, dstImage, VK12.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK12.VK_IMAGE_LAYOUT_GENERAL,
+                VK12.VK_ACCESS_TRANSFER_WRITE_BIT, VK12.VK_ACCESS_SHADER_READ_BIT,
+                VK12.VK_PIPELINE_STAGE_TRANSFER_BIT, VK12.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+    }
+
+    private void upload3DIntsRegions(
+            VkCommandBuffer cmd, MemoryStack stack,
+            long stagingBuf, long stagingAlloc, int[] srcInts, long dstImage
+    ) {
+        int totalBytes = 0;
+        for (int b = 0; b < dirtyBoxCount; b++) {
+            int base = b * 6;
+            int voxels = dirtyBoxes[base + 3] * dirtyBoxes[base + 4] * dirtyBoxes[base + 5];
+            totalBytes = (totalBytes + 15) & ~15;
+            totalBytes += voxels * 8; // R32G32_UINT = 2 ints = 8 bytes/voxel
+        }
+        if (totalBytes <= 0 || totalBytes > srcInts.length * 4) {
+            upload3DInts(cmd, stack, stagingBuf, stagingAlloc, srcInts, dstImage);
+            return;
+        }
+
+        PointerBuffer pMapped = stack.mallocPointer(1);
+        checkVk(Vma.vmaMapMemory(vmaAllocator, stagingAlloc, pMapped), "vmaMapMemory(LPV3DSubInts)");
+        IntBuffer dst = MemoryUtil.memIntBuffer(pMapped.get(0), totalBytes / 4);
+        VkBufferImageCopy.Buffer regions = VkBufferImageCopy.calloc(dirtyBoxCount, stack);
+
+        int byteOff = 0;
+        for (int b = 0; b < dirtyBoxCount; b++) {
+            byteOff = (byteOff + 15) & ~15;
+            int base = b * 6;
+            int x0 = dirtyBoxes[base], y0 = dirtyBoxes[base + 1], z0 = dirtyBoxes[base + 2];
+            int w = dirtyBoxes[base + 3], h = dirtyBoxes[base + 4], d = dirtyBoxes[base + 5];
+            int rowInts = w * 2;
+
+            dst.position(byteOff / 4);
+            for (int dz = 0; dz < d; dz++) {
+                int tz = z0 + dz;
+                for (int dy = 0; dy < h; dy++) {
+                    int srcOff = ((tz * GRID_Y + (y0 + dy)) * GRID_XZ + x0) * 2;
+                    dst.put(srcInts, srcOff, rowInts);
+                }
+            }
+
+            VkBufferImageCopy r = regions.get(b);
+            r.bufferOffset(byteOff).bufferRowLength(0).bufferImageHeight(0);
+            r.imageSubresource().aspectMask(VK12.VK_IMAGE_ASPECT_COLOR_BIT).mipLevel(0).baseArrayLayer(0).layerCount(1);
+            r.imageOffset().set(x0, y0, z0);
+            r.imageExtent().set(w, h, d);
+            byteOff += w * h * d * 8;
+        }
+        Vma.vmaFlushAllocation(vmaAllocator, stagingAlloc, 0, totalBytes);
+        Vma.vmaUnmapMemory(vmaAllocator, stagingAlloc);
+
+        transition3D(cmd, stack, dstImage, VK12.VK_IMAGE_LAYOUT_GENERAL, VK12.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                VK12.VK_ACCESS_SHADER_READ_BIT, VK12.VK_ACCESS_TRANSFER_WRITE_BIT,
+                VK12.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK12.VK_PIPELINE_STAGE_TRANSFER_BIT);
+        VK12.vkCmdCopyBufferToImage(cmd, stagingBuf, dstImage, VK12.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, regions);
+        transition3D(cmd, stack, dstImage, VK12.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK12.VK_IMAGE_LAYOUT_GENERAL,
+                VK12.VK_ACCESS_TRANSFER_WRITE_BIT, VK12.VK_ACCESS_SHADER_READ_BIT,
+                VK12.VK_PIPELINE_STAGE_TRANSFER_BIT, VK12.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+    }
+
+    private void upload3DShortsRegions(
+            VkCommandBuffer cmd, MemoryStack stack,
+            long stagingBuf, long stagingAlloc, short[] srcShorts, long dstImage
+    ) {
+        int totalBytes = 0;
+        for (int b = 0; b < dirtyBoxCount; b++) {
+            int base = b * 6;
+            int voxels = dirtyBoxes[base + 3] * dirtyBoxes[base + 4] * dirtyBoxes[base + 5];
+            totalBytes = (totalBytes + 15) & ~15;
+            totalBytes += voxels * 2;
+        }
+        if (totalBytes <= 0 || totalBytes > srcShorts.length * 2) {
+            upload3DShorts(cmd, stack, stagingBuf, stagingAlloc, srcShorts, dstImage, GRID_XZ, GRID_Y, GRID_XZ);
+            return;
+        }
+
+        PointerBuffer pMapped = stack.mallocPointer(1);
+        checkVk(Vma.vmaMapMemory(vmaAllocator, stagingAlloc, pMapped), "vmaMapMemory(LPV3DSubShorts)");
+        ShortBuffer dst = MemoryUtil.memShortBuffer(pMapped.get(0), totalBytes / 2);
+        VkBufferImageCopy.Buffer regions = VkBufferImageCopy.calloc(dirtyBoxCount, stack);
+
+        int byteOff = 0;
+        for (int b = 0; b < dirtyBoxCount; b++) {
+            byteOff = (byteOff + 15) & ~15;
+            int base = b * 6;
+            int x0 = dirtyBoxes[base], y0 = dirtyBoxes[base + 1], z0 = dirtyBoxes[base + 2];
+            int w = dirtyBoxes[base + 3], h = dirtyBoxes[base + 4], d = dirtyBoxes[base + 5];
+
+            dst.position(byteOff / 2);
+            for (int dz = 0; dz < d; dz++) {
+                int tz = z0 + dz;
+                for (int dy = 0; dy < h; dy++) {
+                    int srcOff = (tz * GRID_Y + (y0 + dy)) * GRID_XZ + x0;
+                    dst.put(srcShorts, srcOff, w);
+                }
+            }
+
+            VkBufferImageCopy r = regions.get(b);
+            r.bufferOffset(byteOff).bufferRowLength(0).bufferImageHeight(0);
+            r.imageSubresource().aspectMask(VK12.VK_IMAGE_ASPECT_COLOR_BIT).mipLevel(0).baseArrayLayer(0).layerCount(1);
+            r.imageOffset().set(x0, y0, z0);
+            r.imageExtent().set(w, h, d);
+            byteOff += w * h * d * 2;
+        }
+        Vma.vmaFlushAllocation(vmaAllocator, stagingAlloc, 0, totalBytes);
+        Vma.vmaUnmapMemory(vmaAllocator, stagingAlloc);
+
+        transition3D(cmd, stack, dstImage, VK12.VK_IMAGE_LAYOUT_GENERAL, VK12.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                VK12.VK_ACCESS_SHADER_READ_BIT, VK12.VK_ACCESS_TRANSFER_WRITE_BIT,
+                VK12.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK12.VK_PIPELINE_STAGE_TRANSFER_BIT);
+        VK12.vkCmdCopyBufferToImage(cmd, stagingBuf, dstImage, VK12.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, regions);
+        transition3D(cmd, stack, dstImage, VK12.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK12.VK_IMAGE_LAYOUT_GENERAL,
+                VK12.VK_ACCESS_TRANSFER_WRITE_BIT, VK12.VK_ACCESS_SHADER_READ_BIT,
+                VK12.VK_PIPELINE_STAGE_TRANSFER_BIT, VK12.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+    }
+
     private void upload3D(
             VkCommandBuffer cmd, MemoryStack stack,
             long stagingBuf, long stagingAlloc, byte[] srcBytes, long dstImage
     ) {
-        upload3D(cmd, stack, stagingBuf, stagingAlloc, srcBytes, dstImage, GRID_SIZE, GRID_SIZE, GRID_SIZE);
+        upload3D(cmd, stack, stagingBuf, stagingAlloc, srcBytes, dstImage, GRID_XZ, GRID_Y, GRID_XZ);
     }
 
     private void upload3D(
@@ -1150,7 +1494,7 @@ public final class RaindioLpvManager implements AutoCloseable {
         region.bufferOffset(0).bufferRowLength(0).bufferImageHeight(0);
         region.imageSubresource().aspectMask(VK12.VK_IMAGE_ASPECT_COLOR_BIT).mipLevel(0).baseArrayLayer(0).layerCount(1);
         region.imageOffset().set(0, 0, 0);
-        region.imageExtent().set(GRID_SIZE, GRID_SIZE, GRID_SIZE);
+        region.imageExtent().set(GRID_XZ, GRID_Y, GRID_XZ);
 
         VK12.vkCmdCopyBufferToImage(cmd, stagingBuf, dstImage, VK12.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, region);
 
@@ -1319,7 +1663,7 @@ public final class RaindioLpvManager implements AutoCloseable {
             this.paletteLutImage = plut[0]; this.paletteLutAlloc = plut[1]; this.paletteLutView = plut[2];
 
             long[] vp = create3DImage(stack, VK12.VK_FORMAT_R16_UINT,
-                    VK12.VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK12.VK_IMAGE_USAGE_SAMPLED_BIT, GRID_SIZE, GRID_SIZE, GRID_SIZE);
+                    VK12.VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK12.VK_IMAGE_USAGE_SAMPLED_BIT, GRID_XZ, GRID_Y, GRID_XZ);
             this.voxelPaletteImage = vp[0]; this.voxelPaletteAlloc = vp[1]; this.voxelPaletteView = vp[2];
 
             long[] fp = create3DImage(stack, VK12.VK_FORMAT_R16_UINT,
@@ -1364,11 +1708,11 @@ public final class RaindioLpvManager implements AutoCloseable {
         }
 
         this.initialized = true;
-        RaindioClientMod.LOGGER.info("[Raindio] Initialized Phase 2 64x64x64 Toroidal Voxel Mask + L1 SH-LPV 3D Compute pipeline.");
+        RaindioClientMod.LOGGER.info("[Raindio] Initialized Phase 2 128x64x128 Toroidal Voxel Mask + L1 SH-LPV 3D Compute pipeline.");
     }
 
     private long[] create3DImage(MemoryStack stack, int format, int usage) {
-        return create3DImage(stack, format, usage, GRID_SIZE, GRID_SIZE, GRID_SIZE);
+        return create3DImage(stack, format, usage, GRID_XZ, GRID_Y, GRID_XZ);
     }
 
     private long[] create3DImage(MemoryStack stack, int format, int usage, int extW, int extH, int extD) {

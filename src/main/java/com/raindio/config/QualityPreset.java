@@ -16,9 +16,9 @@ public enum QualityPreset {
             24, 4, 8,    // ssrMaxSteps, ssrBinarySteps, shadowReflSteps
             4,     // bloomDivisor (1/4 res)
             1,     // pointLightDdaTaps (1-tap)
-            true,  // pointLightBilateral (3x3 edge-preserving bilateral)
-            8, false,    // vlSteps, vlTemporalJitter
-            2,     // lpvStepsPerFrame
+            true,  // pointLightBilateral (joint bilateral upsample)
+            6, false,    // vlSteps, vlTemporalJitter
+            1,     // lpvStepsPerFrame (temporally amortized)
             0.018f,// bloomStrength
             1,     // upscaleMode (TAAU; auto-fallback to FSR 1.0 if TAA disabled)
             0.30f  // fsrSharpness (RCAS)
@@ -34,9 +34,9 @@ public enum QualityPreset {
             36, 4, 16,
             4,
             2,     // 2-tap antithetic
-            true,  // 3x3 edge-preserving bilateral
-            12, false,
-            4,
+            true,  // joint bilateral upsample
+            8, false,
+            1,
             0.024f,
             1,     // TAAU
             0.25f  // RCAS sharpness
@@ -47,14 +47,14 @@ public enum QualityPreset {
             2048,
             64.0f,
             8, 16,
-            false, // Full-res GTAO+SSR
+            true,  // Half-res GTAO+SSR+ReSTIR + joint bilateral upsample
             6, 4, false,
             48, 5, 24,
             2,     // 1/2 res Bloom
             4,     // 4-tap Golden-Angle Vogel Disk
-            false, // direct texelFetch
-            18, false,
-            6,
+            true,  // joint bilateral upsample
+            12, false,
+            2,
             0.024f,
             1,     // TAAU
             0.20f  // RCAS sharpness
@@ -65,14 +65,14 @@ public enum QualityPreset {
             4096,
             90.0f,
             16, 32,
-            false, // Full-res GTAO+SSR
+            false, // Full-res GTAO+SSR+ReSTIR
             8, 5, true,  // 8x5 GTAO + temporal golden-ratio jitter
             64, 6, 32,   // 64 SSR steps + 6 binary refinement + 32 shadow-refl steps
             2,     // 1/2 res Bloom
             8,     // 8-tap Golden-Angle Vogel Disk
             false, // direct texelFetch
-            28, true,    // 28 VL steps + temporal golden-ratio jitter
-            8,     // 8 LPV propagation steps/frame
+            20, true,    // 20 VL steps + temporal golden-ratio jitter
+            2,     // 2 LPV propagation steps/frame (temporally amortized)
             0.026f,
             1,     // TAAU (1.0x native HDR-TAA + gentle RCAS)
             0.15f  // RCAS sharpness

@@ -44,6 +44,8 @@ public final class RaindioAttachments implements AutoCloseable {
 
     private int width = -1;
     private int height = -1;
+    private int pointLightWidth = -1;
+    private int pointLightHeight = -1;
     private int displayWidth = -1;
     private int displayHeight = -1;
     private int shadowResolution = -1;
@@ -57,18 +59,20 @@ public final class RaindioAttachments implements AutoCloseable {
     //   colortex0 / colortex0Scratch (RGBA16F ping-pong, zero fullscreen copy!)
     //   colortex1 (RGBA16F high-precision octahedral normals + skyLight)
     //   colortex2 (RGBA8_UNORM pure linear albedo / translucent color, 50% bandwidth)
-    //   colortex3 (RGBA16F full-res PTGI water normals & roughness)
+    //   colortex3 (RGBA16F full-res procedural water normals & roughness)
     //   pointLightTex (RGBA16F clustered PBR point lights + unified 64^3 LPV GI)
     private GpuTexture colortex0, colortex0Scratch, colortex1, colortex2, colortex3, pointLightTex;
     private GpuTextureView colortex0View, colortex0ScratchView, colortex1View, colortex2View, colortex3View, pointLightView;
 
-    // Half/full internal-resolution SSR + GTAO attachment (colortex9, RGBA16F)
-    private GpuTexture colortex9;
-    private GpuTextureView colortex9View;
+    // Half/full internal-resolution SSR + GTAO attachment (colortex9, RGBA16F) & half-res Volumetrics/Clouds ping-pong
+    private GpuTexture colortex9, volumetricTexA, volumetricTexB;
+    private GpuTextureView colortex9View, volumetricAView, volumetricBView;
 
-    // Quarter/half-resolution Dual Bloom attachments (RGBA16F)
-    private GpuTexture bloomTight, bloomWide;
-    private GpuTextureView bloomTightView, bloomWideView;
+    // Multi-level Dual-Kawase Bloom Pyramid (RGBA16F: 1/2 -> 1/4 -> 1/8 -> 1/16 down, 1/8 -> 1/4 -> 1/2 up)
+    private GpuTexture bloomMip0, bloomMip1, bloomMip2, bloomMip3;
+    private GpuTexture bloomUp2, bloomUp1, bloomUp0;
+    private GpuTextureView bloomMip0View, bloomMip1View, bloomMip2View, bloomMip3View;
+    private GpuTextureView bloomUp2View, bloomUp1View, bloomUp0View;
 
     // Persistent native display-resolution TAA/TAAU history ping-pong (displayW x displayH, RGBA16F)
     private GpuTexture taaHistoryA, taaHistoryB;
@@ -221,6 +225,8 @@ public final class RaindioAttachments implements AutoCloseable {
     private void createViewportTextures(GpuDevice device, int w, int h, int dispW, int dispH, boolean halfResC9, int bloomDiv) {
         int c9W = halfResC9 ? Math.max(2, w / 2) : w;
         int c9H = halfResC9 ? Math.max(2, h / 2) : h;
+        this.pointLightWidth = c9W;
+        this.pointLightHeight = c9H;
         int bloomW = Math.max(2, w / bloomDiv);
         int bloomH = Math.max(2, h / bloomDiv);
 
@@ -229,16 +235,30 @@ public final class RaindioAttachments implements AutoCloseable {
         this.colortex1 = device.createTexture("raindio_colortex1", COLOR_USAGE, GpuFormat.RGBA16_FLOAT, w, h, 1, 1);
         this.colortex2 = device.createTexture("raindio_colortex2", COLOR_USAGE, GpuFormat.RGBA8_UNORM, w, h, 1, 1);
         this.colortex3 = device.createTexture("raindio_colortex3", COLOR_USAGE, GpuFormat.RGBA16_FLOAT, w, h, 1, 1);
-        this.pointLightTex = device.createTexture("raindio_point_lights", COLOR_USAGE, GpuFormat.RGBA16_FLOAT, w, h, 1, 1);
+        this.pointLightTex = device.createTexture("raindio_point_lights", COLOR_USAGE, GpuFormat.RGBA16_FLOAT, c9W, c9H, 1, 1);
 
+        int volW = Math.max(2, w / 2);
+        int volH = Math.max(2, h / 2);
         this.colortex9 = device.createTexture("raindio_colortex9", COLOR_USAGE, GpuFormat.RGBA16_FLOAT, c9W, c9H, 1, 1);
-        this.bloomTight = device.createTexture("raindio_bloom_tight", COLOR_USAGE, GpuFormat.RGBA16_FLOAT, bloomW, bloomH, 1, 1);
-        this.bloomWide = device.createTexture("raindio_bloom_wide", COLOR_USAGE, GpuFormat.RGBA16_FLOAT, bloomW, bloomH, 1, 1);
+        this.volumetricTexA = device.createTexture("raindio_volumetrics_half_a", COLOR_USAGE, GpuFormat.RGBA16_FLOAT, volW, volH, 1, 1);
+        this.volumetricTexB = device.createTexture("raindio_volumetrics_half_b", COLOR_USAGE, GpuFormat.RGBA16_FLOAT, volW, volH, 1, 1);
 
-        // Native display-resolution TAA/TAAU history & intermediate LDR buffer for RCAS
+        int b0W = Math.max(2, dispW / 2),  b0H = Math.max(2, dispH / 2);
+        int b1W = Math.max(2, dispW / 4),  b1H = Math.max(2, dispH / 4);
+        int b2W = Math.max(2, dispW / 8),  b2H = Math.max(2, dispH / 8);
+        int b3W = Math.max(2, dispW / 16), b3H = Math.max(2, dispH / 16);
+        this.bloomMip0 = device.createTexture("raindio_bloom_mip0", COLOR_USAGE, GpuFormat.RGBA16_FLOAT, b0W, b0H, 1, 1);
+        this.bloomMip1 = device.createTexture("raindio_bloom_mip1", COLOR_USAGE, GpuFormat.RGBA16_FLOAT, b1W, b1H, 1, 1);
+        this.bloomMip2 = device.createTexture("raindio_bloom_mip2", COLOR_USAGE, GpuFormat.RGBA16_FLOAT, b2W, b2H, 1, 1);
+        this.bloomMip3 = device.createTexture("raindio_bloom_mip3", COLOR_USAGE, GpuFormat.RGBA16_FLOAT, b3W, b3H, 1, 1);
+        this.bloomUp2  = device.createTexture("raindio_bloom_up2",  COLOR_USAGE, GpuFormat.RGBA16_FLOAT, b2W, b2H, 1, 1);
+        this.bloomUp1  = device.createTexture("raindio_bloom_up1",  COLOR_USAGE, GpuFormat.RGBA16_FLOAT, b1W, b1H, 1, 1);
+        this.bloomUp0  = device.createTexture("raindio_bloom_up0",  COLOR_USAGE, GpuFormat.RGBA16_FLOAT, b0W, b0H, 1, 1);
+
+        // Native display-resolution TAA/TAAU history (RGBA16F) & compact RGBA8 LDR intermediate (50% TBDR bandwidth)
         this.taaHistoryA = device.createTexture("raindio_taa_history_a", COLOR_USAGE, GpuFormat.RGBA16_FLOAT, dispW, dispH, 1, 1);
         this.taaHistoryB = device.createTexture("raindio_taa_history_b", COLOR_USAGE, GpuFormat.RGBA16_FLOAT, dispW, dispH, 1, 1);
-        this.displayLdr = device.createTexture("raindio_display_ldr", COLOR_USAGE, GpuFormat.RGBA16_FLOAT, dispW, dispH, 1, 1);
+        this.displayLdr = device.createTexture("raindio_display_ldr", COLOR_USAGE, GpuFormat.RGBA8_UNORM, dispW, dispH, 1, 1);
 
         this.depthtex0 = device.createTexture("raindio_depthtex0", DEPTH_USAGE, GpuFormat.D32_FLOAT, w, h, 1, 1);
         this.depthtex1 = device.createTexture("raindio_depthtex1", DEPTH_USAGE, GpuFormat.D32_FLOAT, w, h, 1, 1);
@@ -250,8 +270,15 @@ public final class RaindioAttachments implements AutoCloseable {
         this.colortex3View = device.createTextureView(this.colortex3);
         this.pointLightView = device.createTextureView(this.pointLightTex);
         this.colortex9View = device.createTextureView(this.colortex9);
-        this.bloomTightView = device.createTextureView(this.bloomTight);
-        this.bloomWideView = device.createTextureView(this.bloomWide);
+        this.volumetricAView = device.createTextureView(this.volumetricTexA);
+        this.volumetricBView = device.createTextureView(this.volumetricTexB);
+        this.bloomMip0View = device.createTextureView(this.bloomMip0);
+        this.bloomMip1View = device.createTextureView(this.bloomMip1);
+        this.bloomMip2View = device.createTextureView(this.bloomMip2);
+        this.bloomMip3View = device.createTextureView(this.bloomMip3);
+        this.bloomUp2View  = device.createTextureView(this.bloomUp2);
+        this.bloomUp1View  = device.createTextureView(this.bloomUp1);
+        this.bloomUp0View  = device.createTextureView(this.bloomUp0);
         this.taaHistoryAView = device.createTextureView(this.taaHistoryA);
         this.taaHistoryBView = device.createTextureView(this.taaHistoryB);
         this.displayLdrView = device.createTextureView(this.displayLdr);
@@ -272,8 +299,15 @@ public final class RaindioAttachments implements AutoCloseable {
             encoder.clearColorTexture(colortex2, CLEAR_BLACK);
             encoder.clearColorTexture(colortex3, CLEAR_BLACK);
             encoder.clearColorTexture(colortex9, CLEAR_BLACK);
-            encoder.clearColorTexture(bloomTight, CLEAR_BLACK);
-            encoder.clearColorTexture(bloomWide, CLEAR_BLACK);
+            encoder.clearColorTexture(volumetricTexA, CLEAR_BLACK);
+            encoder.clearColorTexture(volumetricTexB, CLEAR_BLACK);
+            encoder.clearColorTexture(bloomMip0, CLEAR_BLACK);
+            encoder.clearColorTexture(bloomMip1, CLEAR_BLACK);
+            encoder.clearColorTexture(bloomMip2, CLEAR_BLACK);
+            encoder.clearColorTexture(bloomMip3, CLEAR_BLACK);
+            encoder.clearColorTexture(bloomUp2, CLEAR_BLACK);
+            encoder.clearColorTexture(bloomUp1, CLEAR_BLACK);
+            encoder.clearColorTexture(bloomUp0, CLEAR_BLACK);
             encoder.clearColorTexture(pointLightTex, CLEAR_BLACK);
             encoder.clearColorTexture(displayLdr, CLEAR_BLACK);
             encoder.clearColorTexture(taaHistoryA, CLEAR_BLACK);
@@ -345,10 +379,13 @@ public final class RaindioAttachments implements AutoCloseable {
     public boolean isInitialized() { return initialized; }
     public int width() { return width; }
     public int height() { return height; }
+    public int pointLightWidth() { return pointLightWidth; }
+    public int pointLightHeight() { return pointLightHeight; }
     public int displayWidth() { return displayWidth; }
     public int displayHeight() { return displayHeight; }
 
     public GpuTexture colortex0() { return colortex0; }
+    public GpuTexture colortex0Scratch() { return colortex0Scratch; }
     public GpuTexture colortex1() { return colortex1; }
     public GpuTexture colortex2() { return colortex2; }
     public GpuTexture colortex3() { return colortex3; }
@@ -367,8 +404,15 @@ public final class RaindioAttachments implements AutoCloseable {
     public GpuTextureView colortex1View() { return colortex1View; }
     public GpuTextureView colortex2View() { return colortex2View; }
     public GpuTextureView colortex3View() { return colortex3View; }
-    public GpuTextureView bloomTightView() { return bloomTightView; }
-    public GpuTextureView bloomWideView() { return bloomWideView; }
+    public GpuTextureView bloomTightView() { return bloomUp0View; }
+    public GpuTextureView bloomWideView() { return bloomMip0View; }
+    public GpuTextureView bloomMip0View() { return bloomMip0View; }
+    public GpuTextureView bloomMip1View() { return bloomMip1View; }
+    public GpuTextureView bloomMip2View() { return bloomMip2View; }
+    public GpuTextureView bloomMip3View() { return bloomMip3View; }
+    public GpuTextureView bloomUp2View()  { return bloomUp2View; }
+    public GpuTextureView bloomUp1View()  { return bloomUp1View; }
+    public GpuTextureView bloomUp0View()  { return bloomUp0View; }
     public GpuTextureView colortex6View() { return colortex6View; }
     public GpuTextureView autoExposureView() { return autoExposureView; }
     // Legacy Compute GI stubs (colortex8A/B no longer allocated)
@@ -377,8 +421,12 @@ public final class RaindioAttachments implements AutoCloseable {
     public GpuTexture colortex8WriteTexture() { return null; }
     public GpuTextureView taaHistoryReadView() { return historyIndex ? taaHistoryBView : taaHistoryAView; }
     public GpuTextureView taaHistoryWriteView() { return historyIndex ? taaHistoryAView : taaHistoryBView; }
+    public GpuTexture taaHistoryWriteTexture() { return historyIndex ? taaHistoryA : taaHistoryB; }
     public GpuTextureView displayLdrView() { return displayLdrView; }
     public GpuTextureView colortex9View() { return colortex9View; }
+    public GpuTextureView volumetricReadView() { return historyIndex ? volumetricBView : volumetricAView; }
+    public GpuTextureView volumetricWriteView() { return historyIndex ? volumetricAView : volumetricBView; }
+    public GpuTextureView volumetricView() { return volumetricWriteView(); }
     public GpuTextureView pointLightView() { return pointLightView; }
     public GpuTextureView depthtex0View() { return depthtex0View; }
     public GpuTextureView depthtex1View() { return depthtex1View; }
@@ -396,8 +444,15 @@ public final class RaindioAttachments implements AutoCloseable {
         closeQuietly(colortex2View); colortex2View = null;
         closeQuietly(colortex3View); colortex3View = null;
         closeQuietly(colortex9View); colortex9View = null;
-        closeQuietly(bloomTightView); bloomTightView = null;
-        closeQuietly(bloomWideView); bloomWideView = null;
+        closeQuietly(volumetricAView); volumetricAView = null;
+        closeQuietly(volumetricBView); volumetricBView = null;
+        closeQuietly(bloomMip0View); bloomMip0View = null;
+        closeQuietly(bloomMip1View); bloomMip1View = null;
+        closeQuietly(bloomMip2View); bloomMip2View = null;
+        closeQuietly(bloomMip3View); bloomMip3View = null;
+        closeQuietly(bloomUp2View); bloomUp2View = null;
+        closeQuietly(bloomUp1View); bloomUp1View = null;
+        closeQuietly(bloomUp0View); bloomUp0View = null;
         closeQuietly(taaHistoryAView); taaHistoryAView = null;
         closeQuietly(taaHistoryBView); taaHistoryBView = null;
         closeQuietly(displayLdrView); displayLdrView = null;
@@ -411,8 +466,15 @@ public final class RaindioAttachments implements AutoCloseable {
         closeQuietly(colortex2); colortex2 = null;
         closeQuietly(colortex3); colortex3 = null;
         closeQuietly(colortex9); colortex9 = null;
-        closeQuietly(bloomTight); bloomTight = null;
-        closeQuietly(bloomWide); bloomWide = null;
+        closeQuietly(volumetricTexA); volumetricTexA = null;
+        closeQuietly(volumetricTexB); volumetricTexB = null;
+        closeQuietly(bloomMip0); bloomMip0 = null;
+        closeQuietly(bloomMip1); bloomMip1 = null;
+        closeQuietly(bloomMip2); bloomMip2 = null;
+        closeQuietly(bloomMip3); bloomMip3 = null;
+        closeQuietly(bloomUp2); bloomUp2 = null;
+        closeQuietly(bloomUp1); bloomUp1 = null;
+        closeQuietly(bloomUp0); bloomUp0 = null;
         closeQuietly(taaHistoryA); taaHistoryA = null;
         closeQuietly(taaHistoryB); taaHistoryB = null;
         closeQuietly(displayLdr); displayLdr = null;

@@ -16,6 +16,7 @@ public final class RaindioConfig {
     public static final int UPSCALE_OFF = 0;
     public static final int UPSCALE_TAAU = 1;
     public static final int UPSCALE_FSR1 = 2;
+    public static final int UPSCALE_METALFX = 3;
 
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
     private static final String FILE_NAME = "raindio.json";
@@ -40,16 +41,19 @@ public final class RaindioConfig {
     public int pointLightDdaTaps = 2;
     public boolean pointLightBilateral = true;
     public boolean pointLightTopK = true;
-    public int vlSteps = 12;
-    public boolean vlTemporalJitter = false;
-    public int lpvStepsPerFrame = 4;
+    public int vlSteps = 8;
+    public boolean vlTemporalJitter = true;
+    public int lpvStepsPerFrame = 1;
     public float pointLightIntensity = 1.00f;
     public int pointLightColorMode = 0; // 0=Default, 1=Warm, 2=Neutral, 3=Cool, 4=Rose, 5=Emerald
 
     public boolean volumetricCloudsEnabled = true;
-    public int volumetricCloudSteps = 40;       // 24 (Low), 40 (High), 64 (Ultra)
+    public boolean volumetricLightEnabled = true;
+    public int volumetricCloudSteps = 24;       // 24 (Balanced/TAA), 40 (High), 64 (Ultra)
     public float volumetricCloudCoverage = 0.52f; // 0.10 .. 0.90
     public float volumetricCloudDensity = 1.00f;  // 0.30 .. 2.00
+    public boolean metalHardwareRt = false;       // Experimental cross-API Metal HW RT (OFF by default for max FPS & zero latency)
+    public boolean microNormalBump = false;       // Procedural bevel normal bump mapping (OFF by default for max FPS)
 
     public boolean taaEnabled = true;
     public boolean fxaaEnabled = true;
@@ -67,7 +71,7 @@ public final class RaindioConfig {
             case 3 -> new float[] { 0.68f, 0.94f, 1.24f }; // Cool
             case 4 -> new float[] { 1.16f, 0.72f, 0.88f }; // Rose
             case 5 -> new float[] { 0.64f, 1.16f, 0.80f }; // Emerald
-            default -> new float[] { 1.00f, 1.00f, 1.00f }; // Default
+            default -> new float[] { 0.86f, 0.96f, 1.14f }; // Default (clean slightly cool neutral)
         };
     }
 
@@ -82,8 +86,14 @@ public final class RaindioConfig {
         };
     }
 
-    /** Returns active upscale mode: TAAU automatically falls back to FSR 1.0 when TAA is disabled. */
+    /** Returns active upscale mode: MetalFX falls back on non-Apple-Silicon; TAAU falls back to FSR 1.0 when TAA is off. */
     public int effectiveUpscaleMode() {
+        if (upscaleMode == UPSCALE_METALFX) {
+            if (!com.raindio.vulkan.RaindioMetalFxBridge.isMacAppleSilicon()) {
+                return taaEnabled ? UPSCALE_TAAU : UPSCALE_FSR1;
+            }
+            return UPSCALE_METALFX;
+        }
         if (upscaleMode == UPSCALE_TAAU && !taaEnabled) {
             return UPSCALE_FSR1;
         }
@@ -157,9 +167,12 @@ public final class RaindioConfig {
         this.pointLightIntensity = 1.00f;
         this.pointLightColorMode = 0;
         this.volumetricCloudsEnabled = true;
-        this.volumetricCloudSteps = 40;
+        this.volumetricLightEnabled = true;
+        this.volumetricCloudSteps = 24;
         this.volumetricCloudCoverage = 0.52f;
         this.volumetricCloudDensity = 1.00f;
+        this.metalHardwareRt = false;
+        this.microNormalBump = false;
         this.taaEnabled = true;
         this.fxaaEnabled = true;
         this.exposure = 0.95f;
@@ -171,7 +184,7 @@ public final class RaindioConfig {
     public void sanitize() {
         if (preset == null) preset = QualityPreset.BALANCED;
         renderScale = clamp(renderScale, 0.50f, 1.00f);
-        upscaleMode = clampInt(upscaleMode, UPSCALE_OFF, UPSCALE_FSR1);
+        upscaleMode = clampInt(upscaleMode, UPSCALE_OFF, UPSCALE_METALFX);
         fsrSharpness = clamp(fsrSharpness, 0.00f, 1.00f);
         if (shadowResolution != 1024 && shadowResolution != 2048 && shadowResolution != 4096) {
             shadowResolution = preset.shadowResolution;
@@ -259,9 +272,12 @@ public final class RaindioConfig {
         this.pointLightIntensity = other.pointLightIntensity;
         this.pointLightColorMode = other.pointLightColorMode;
         this.volumetricCloudsEnabled = other.volumetricCloudsEnabled;
+        this.volumetricLightEnabled = other.volumetricLightEnabled;
         this.volumetricCloudSteps = other.volumetricCloudSteps;
         this.volumetricCloudCoverage = other.volumetricCloudCoverage;
         this.volumetricCloudDensity = other.volumetricCloudDensity;
+        this.metalHardwareRt = other.metalHardwareRt;
+        this.microNormalBump = other.microNormalBump;
         this.taaEnabled = other.taaEnabled;
         this.fxaaEnabled = other.fxaaEnabled;
         this.exposure = other.exposure;

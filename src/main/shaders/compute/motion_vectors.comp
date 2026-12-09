@@ -1,0 +1,64 @@
+#version 450
+
+// ============================================================================
+// Raindio Native Vulkan Compute — Screen-Space Pixel Motion Vectors for MetalFX
+//   - Outputs exact 2D pixel velocity (prevPixel - curPixel) in RG16F
+//   - Matches Apple MTLFXTemporalScaler convention: motionVectorScale = (1, 1),
+//     top-left origin (0,0), pointing from current pixel to previous-frame pixel
+// ============================================================================
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+#include "common/raindio_uniforms.glsl"
+#include "lib/common.glsl"
+
+layout(set = 0, binding = 1) uniform sampler2D depthtex0;
+layout(set = 0, binding = 2, rg16f) uniform writeonly image2D uMotionOut;
+
+void main() {
+    ivec2 outSize = imageSize(uMotionOut);
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    if (gid.x >= outSize.x || gid.y >= outSize.y) return;
+
+    vec2 uv = (vec2(gid) + 0.5) / vec2(outSize);
+    vec2 unjitteredUV = clamp(uv - taaJitter * 0.5, vec2(0.0005), vec2(0.9995));
+    float rawDepth = texelFetch(depthtex0, gid, 0).r;
+
+    vec2 prevUV = unjitteredUV;
+    if (rawDepth <= 1e-6) {
+        // Sky / infinite distance: pure camera rotation reprojection
+        vec4 ndc = vec4(unjitteredUV * 2.0 - 1.0, 0.5, 1.0);
+        vec4 vp = gbufferProjectionInverse * ndc;
+        vec3 viewDir = normalize(vp.xyz / max(abs(vp.w), 1e-6));
+        vec3 worldDir = normalize((gbufferModelViewInverse * vec4(viewDir, 0.0)).xyz);
+        vec3 prevViewDir = mat3(gbufferPreviousModelView) * worldDir;
+        if (prevViewDir.z < -1e-4) {
+            vec4 prevClip = gbufferPreviousProjection * vec4(prevViewDir * 100.0, 1.0);
+            if (prevClip.w > 1e-4) {
+                prevUV = (prevClip.xy / prevClip.w) * 0.5 + 0.5;
+            }
+        }
+    } else {
+        // Exact Reverse-Z depth reprojection for terrain, water, glass & entities
+        vec4 ndc = vec4(unjitteredUV * 2.0 - 1.0, rawDepth, 1.0);
+        vec4 vp = gbufferProjectionInverse * ndc;
+        vec3 viewPos = vp.xyz / max(vp.w, 1e-6);
+        vec3 worldRel = (gbufferModelViewInverse * vec4(viewPos, 1.0)).xyz;
+        vec3 prevWorldRel = worldRel + (cameraPosition - previousCameraPosition);
+        vec4 prevViewPos = gbufferPreviousModelView * vec4(prevWorldRel, 1.0);
+        if (prevViewPos.z < -1e-4) {
+            vec4 prevClip = gbufferPreviousProjection * prevViewPos;
+            if (prevClip.w > 1e-4) {
+                prevUV = (prevClip.xy / prevClip.w) * 0.5 + 0.5;
+            }
+        }
+    }
+
+    // MetalFX convention: (prevPixel - curPixel) in input-texture pixel units
+    vec2 motionPx = (prevUV - unjitteredUV) * vec2(outSize);
+    if (any(isnan(motionPx)) || any(isinf(motionPx))) {
+        motionPx = vec2(0.0);
+    }
+    motionPx = clamp(motionPx, vec2(-2048.0), vec2(2048.0));
+    imageStore(uMotionOut, gid, vec4(motionPx, 0.0, 0.0));
+}

@@ -31,6 +31,8 @@ public final class RaindioCompositePipelines implements AutoCloseable {
     private static final Executor DIRECT_EXECUTOR = Runnable::run;
     private static final ColorTargetState RGBA16F_TARGET =
             new ColorTargetState(Optional.empty(), GpuFormat.RGBA16_FLOAT, ColorTargetState.WRITE_ALL);
+    private static final ColorTargetState RGBA8_TARGET =
+            new ColorTargetState(Optional.empty(), GpuFormat.RGBA8_UNORM, ColorTargetState.WRITE_ALL);
 
     private final RaindioShaderSource shaderSource = new RaindioShaderSource();
 
@@ -38,9 +40,13 @@ public final class RaindioCompositePipelines implements AutoCloseable {
     private CompiledRenderPipeline composite0;
     private CompiledRenderPipeline composite1;
     private CompiledRenderPipeline composite2;
+    private CompiledRenderPipeline compositeVolumetrics;
     private CompiledRenderPipeline composite3;
     private CompiledRenderPipeline composite4;
+    private CompiledRenderPipeline bloomKawaseDown;
+    private CompiledRenderPipeline bloomKawaseUp;
     private CompiledRenderPipeline composite5;
+    private CompiledRenderPipeline composite5Ldr;
     private CompiledRenderPipeline taaResolve;
     private CompiledRenderPipeline fsrEasu;
     private CompiledRenderPipeline finalPass;
@@ -65,16 +71,24 @@ public final class RaindioCompositePipelines implements AutoCloseable {
                     new String[] {}, new ColorTargetState[] { RGBA16F_TARGET });
             composite4 = compileFullscreen(device, "composite/composite4", config, debugView,
                     new String[] { "colortex0" },
-                    new ColorTargetState[] { RGBA16F_TARGET, RGBA16F_TARGET });
+                    new ColorTargetState[] { RGBA16F_TARGET });
+            bloomKawaseDown = compileFullscreen(device, "composite/bloom_kawase_down", config, debugView,
+                    new String[] { "uSrcMip" },
+                    new ColorTargetState[] { RGBA16F_TARGET });
+            bloomKawaseUp = compileFullscreen(device, "composite/bloom_kawase_up", config, debugView,
+                    new String[] { "uLowMip", "uSkipMip" },
+                    new ColorTargetState[] { RGBA16F_TARGET });
             fsrEasu = compileFullscreen(device, "composite/fsr_easu", config, debugView,
                     new String[] { "colortex0" },
-                    new ColorTargetState[] { RGBA16F_TARGET });
+                    new ColorTargetState[] { RGBA8_TARGET });
         } else {
             RaindioAttachments.waitVulkanDeviceIdle(encoder);
             closeQuietly(composite1);
             closeQuietly(composite2);
+            closeQuietly(compositeVolumetrics);
             closeQuietly(composite3);
             closeQuietly(composite5);
+            closeQuietly(composite5Ldr);
             closeQuietly(taaResolve);
             closeQuietly(finalPass);
         }
@@ -83,14 +97,20 @@ public final class RaindioCompositePipelines implements AutoCloseable {
                 new String[] { "depthtex0", "colortex1", "noisetex" },
                 new ColorTargetState[] { RGBA16F_TARGET });
         composite2 = compileFullscreen(device, "composite/composite2", config, debugView,
-                new String[] { "colortex0", "colortex1", "colortex3", "colortex6", "depthtex0", "depthtex1", "noisetex", "shadowtex0", "shadowcolor0" },
+                new String[] { "colortex1", "depthtex0", "depthtex1" },
+                new ColorTargetState[] { RGBA16F_TARGET });
+        compositeVolumetrics = compileFullscreen(device, "composite/composite_volumetrics", config, debugView,
+                new String[] { "depthtex0", "colortex1", "colortex6", "noisetex", "shadowtex0", "volumetricHistory" },
                 new ColorTargetState[] { RGBA16F_TARGET });
         composite3 = compileFullscreen(device, "composite/composite3", config, debugView,
-                new String[] { "colortex0", "colortex1", "colortex2", "colortex3", "colortex6", "colortex9", "depthtex0", "depthtex1", "noisetex", "shadowtex0", "pointLightTex" },
+                new String[] { "colortex0", "colortex1", "colortex2", "colortex3", "colortex6", "colortex9", "depthtex0", "depthtex1", "noisetex", "shadowtex0", "pointLightTex", "volumetricTex" },
                 new ColorTargetState[] { RGBA16F_TARGET });
         composite5 = compileFullscreen(device, "composite/composite5", config, debugView,
                 new String[] { "colortex0", "colortex3", "colortex4", "autoExposureTex" },
                 new ColorTargetState[] { RGBA16F_TARGET });
+        composite5Ldr = compileFullscreen(device, "composite/composite5", config, debugView,
+                new String[] { "colortex0", "colortex3", "colortex4", "autoExposureTex" },
+                new ColorTargetState[] { RGBA8_TARGET });
         taaResolve = compileFullscreen(device, "composite/taa_resolve", config, debugView,
                 new String[] { "colortex0", "taaHistory", "depthtex0" },
                 new ColorTargetState[] { RGBA16F_TARGET });
@@ -196,8 +216,10 @@ public final class RaindioCompositePipelines implements AutoCloseable {
             RaindioNoiseTexture noise,
             RaindioLpvManager lpvManager,
             RaindioPointLightManager pointLights,
+            RaindioFroxelManager froxelManager,
             RaindioRtReflectionManager rtReflections,
             RaindioMetalRtManager metalRt,
+            RaindioMetalFxManager metalFxManager,
             RaindioAutoExposure autoExposure,
             RaindioConfig config,
             GpuTextureView mainColorView,
@@ -237,7 +259,7 @@ public final class RaindioCompositePipelines implements AutoCloseable {
             atmLutReady = true;
         }
 
-        // 2. composite1 -> colortex3 (full-res PTGI water normals & roughness)
+        // 2. composite1 -> colortex3 (full-res procedural water normals & roughness)
         try (RenderPass pass = encoder.createRenderPass(
                 RenderPassDescriptor.builder(() -> "raindio_composite1_water")
                         .withColorAttachment(att.colortex3View())
@@ -260,28 +282,38 @@ public final class RaindioCompositePipelines implements AutoCloseable {
             pointLights.dispatch(encoder, att, uniforms, lpvManager, debugView, config.pointLightDdaTaps, config.pointLightTopK);
         }
 
-        // 3. composite2 -> colortex9 (half-resolution SSR + shadow reflection fallback + GTAO)
+        // 3. composite2 -> colortex9.a (half-resolution Horizon-Based GTAO + Contact Shadows)
         try (RenderPass pass = encoder.createRenderPass(
                 RenderPassDescriptor.builder(() -> "raindio_composite2_ssr_gtao_half")
                         .withColorAttachment(att.colortex9View())
                         .build())) {
             pass.setPipeline(composite2);
             pass.setUniform("FrameUniforms", uniforms.frameBuffer());
-            pass.setUniform("colortex0", att.colortex0View(), linearClamp);
             pass.setUniform("colortex1", att.colortex1View(), nearestClamp);
-            pass.setUniform("colortex3", att.colortex3View(), linearClamp);
-            pass.setUniform("colortex6", att.colortex6View(), linearClamp);
             pass.setUniform("depthtex0", att.depthtex0View(), nearestClamp);
             pass.setUniform("depthtex1", att.depthtex1View(), nearestClamp);
-            pass.setUniform("noisetex", noise.view(), linearRepeat);
-            pass.setUniform("shadowtex0", att.shadowtex0View(), nearestClamp);
-            pass.setUniform("shadowcolor0", att.shadowcolor0View(), linearClamp);
             pass.draw(3, 1, 0, 0);
         }
 
-        // 3b. Hybrid Ray-Traced Reflections (Apple M3+ Metal Hardware RT Cores when available, else Vulkan Voxel RT) -> colortex9.rgb
+        // 3b. Hybrid Ray-Traced Reflections (pure zero-latency Vulkan SSR + Voxel RT by default; optional Metal HW RT) -> colortex9.rgb
         if (rtReflections != null && rtReflections.isAvailable()) {
-            rtReflections.dispatch(encoder, att, uniforms, noise, lpvManager, metalRt);
+            rtReflections.dispatch(encoder, att, uniforms, noise, lpvManager, config.metalHardwareRt ? metalRt : null);
+        }
+
+        // 3c. Half-Resolution Volumetric Clouds & Sky (with Temporal EMA Denoising) -> volumetricWriteView
+        try (RenderPass pass = encoder.createRenderPass(
+                RenderPassDescriptor.builder(() -> "raindio_composite_volumetrics_half")
+                        .withColorAttachment(att.volumetricWriteView())
+                        .build())) {
+            pass.setPipeline(compositeVolumetrics);
+            pass.setUniform("FrameUniforms", uniforms.frameBuffer());
+            pass.setUniform("depthtex0", att.depthtex0View(), nearestClamp);
+            pass.setUniform("colortex1", att.colortex1View(), nearestClamp);
+            pass.setUniform("colortex6", att.colortex6View(), linearClamp);
+            pass.setUniform("noisetex", noise.view(), linearRepeat);
+            pass.setUniform("shadowtex0", att.shadowtex0View(), nearestClamp);
+            pass.setUniform("volumetricHistory", att.volumetricReadView(), linearClamp);
+            pass.draw(3, 1, 0, 0);
         }
 
         // 4. composite3: reads colortex0 -> writes colortex0Scratch (ZERO fullscreen copy ping-pong!)
@@ -302,19 +334,34 @@ public final class RaindioCompositePipelines implements AutoCloseable {
             pass.setUniform("noisetex", noise.view(), linearRepeat);
             pass.setUniform("shadowtex0", att.shadowtex0View(), nearestClamp);
             pass.setUniform("pointLightTex", att.pointLightView(), nearestClamp);
+            pass.setUniform("volumetricTex", att.volumetricView(), nearestClamp);
             pass.draw(3, 1, 0, 0);
         }
 
+        // 4a. 3D Froxel Volumetric Scattering (Sunbeams + Local Point Lights) -> colortex0Scratch
+        if (froxelManager != null && froxelManager.isAvailable()) {
+            froxelManager.dispatch(encoder, att, uniforms, pointLights, lpvManager, config.volumetricLightEnabled, debugView);
+        }
+
         int effectiveUpscale = config.effectiveUpscaleMode();
+        boolean wantMetalFx = (effectiveUpscale == RaindioConfig.UPSCALE_METALFX && debugView == 0
+                && metalFxManager != null && metalFxManager.isAvailable());
         boolean runTaaResolve = config.taaEnabled && (effectiveUpscale != RaindioConfig.UPSCALE_FSR1);
         boolean needsSpatialUpscale = (att.width() != att.displayWidth() || att.height() != att.displayHeight());
 
-        // 4b. Path A (TAAU / Native HDR-TAA): resolves internal HDR -> native displayW x displayH taaHistoryWrite
+        // 4b. Path M (macOS Apple Silicon MetalFX Temporal Upscaler): zero-copy GPU MTLFXTemporalScaler -> taaHistoryWrite
+        //     Path A (TAAU / Native HDR-TAA): resolves internal HDR -> native displayW x displayH taaHistoryWrite
         //     Path B (FSR 1.0) or Path C (OFF without TAA): stays at internal renderW x renderH colortex0Scratch
         GpuTextureView hdrPostTaaView = att.colortex0ScratchView();
         int hdrWidth = att.width();
         int hdrHeight = att.height();
-        if (runTaaResolve) {
+        boolean resolvedToDisplay = false;
+        if (wantMetalFx && metalFxManager.dispatch(encoder, att, uniforms)) {
+            hdrPostTaaView = att.taaHistoryWriteView();
+            hdrWidth = att.displayWidth();
+            hdrHeight = att.displayHeight();
+            resolvedToDisplay = true;
+        } else if (runTaaResolve) {
             try (RenderPass pass = encoder.createRenderPass(
                     RenderPassDescriptor.builder(() -> "raindio_hdr_taau_resolve")
                             .withColorAttachment(att.taaHistoryWriteView())
@@ -329,6 +376,7 @@ public final class RaindioCompositePipelines implements AutoCloseable {
             hdrPostTaaView = att.taaHistoryWriteView();
             hdrWidth = att.displayWidth();
             hdrHeight = att.displayHeight();
+            resolvedToDisplay = true;
         }
 
         // 4c. GPU Luminance Histogram Auto-Exposure (dispatched with exact HDR source dimensions)
@@ -336,27 +384,84 @@ public final class RaindioCompositePipelines implements AutoCloseable {
             autoExposure.dispatch(encoder, att, hdrPostTaaView, hdrWidth, hdrHeight);
         }
 
-        // 5. composite4 -> 1/4 or 1/2-res bloomTight + bloomWide
+        // 5. Dual-Kawase Pyramid Bloom: Prefilter (1/2) -> 3x Downsample (1/4, 1/8, 1/16) -> 3x Upsample (1/8, 1/4, 1/2)
         try (RenderPass pass = encoder.createRenderPass(
-                RenderPassDescriptor.builder(() -> "raindio_composite4_bloom")
-                        .withColorAttachment(att.bloomTightView())
-                        .withColorAttachment(att.bloomWideView())
+                RenderPassDescriptor.builder(() -> "raindio_bloom_prefilter")
+                        .withColorAttachment(att.bloomMip0View())
                         .build())) {
             pass.setPipeline(composite4);
             pass.setUniform("FrameUniforms", uniforms.frameBuffer());
             pass.setUniform("colortex0", hdrPostTaaView, linearClamp);
             pass.draw(3, 1, 0, 0);
         }
+        try (RenderPass pass = encoder.createRenderPass(
+                RenderPassDescriptor.builder(() -> "raindio_bloom_kawase_down1")
+                        .withColorAttachment(att.bloomMip1View())
+                        .build())) {
+            pass.setPipeline(bloomKawaseDown);
+            pass.setUniform("FrameUniforms", uniforms.frameBuffer());
+            pass.setUniform("uSrcMip", att.bloomMip0View(), linearClamp);
+            pass.draw(3, 1, 0, 0);
+        }
+        try (RenderPass pass = encoder.createRenderPass(
+                RenderPassDescriptor.builder(() -> "raindio_bloom_kawase_down2")
+                        .withColorAttachment(att.bloomMip2View())
+                        .build())) {
+            pass.setPipeline(bloomKawaseDown);
+            pass.setUniform("FrameUniforms", uniforms.frameBuffer());
+            pass.setUniform("uSrcMip", att.bloomMip1View(), linearClamp);
+            pass.draw(3, 1, 0, 0);
+        }
+        try (RenderPass pass = encoder.createRenderPass(
+                RenderPassDescriptor.builder(() -> "raindio_bloom_kawase_down3")
+                        .withColorAttachment(att.bloomMip3View())
+                        .build())) {
+            pass.setPipeline(bloomKawaseDown);
+            pass.setUniform("FrameUniforms", uniforms.frameBuffer());
+            pass.setUniform("uSrcMip", att.bloomMip2View(), linearClamp);
+            pass.draw(3, 1, 0, 0);
+        }
+        try (RenderPass pass = encoder.createRenderPass(
+                RenderPassDescriptor.builder(() -> "raindio_bloom_kawase_up2")
+                        .withColorAttachment(att.bloomUp2View())
+                        .build())) {
+            pass.setPipeline(bloomKawaseUp);
+            pass.setUniform("FrameUniforms", uniforms.frameBuffer());
+            pass.setUniform("uLowMip", att.bloomMip3View(), linearClamp);
+            pass.setUniform("uSkipMip", att.bloomMip2View(), linearClamp);
+            pass.draw(3, 1, 0, 0);
+        }
+        try (RenderPass pass = encoder.createRenderPass(
+                RenderPassDescriptor.builder(() -> "raindio_bloom_kawase_up1")
+                        .withColorAttachment(att.bloomUp1View())
+                        .build())) {
+            pass.setPipeline(bloomKawaseUp);
+            pass.setUniform("FrameUniforms", uniforms.frameBuffer());
+            pass.setUniform("uLowMip", att.bloomUp2View(), linearClamp);
+            pass.setUniform("uSkipMip", att.bloomMip1View(), linearClamp);
+            pass.draw(3, 1, 0, 0);
+        }
+        try (RenderPass pass = encoder.createRenderPass(
+                RenderPassDescriptor.builder(() -> "raindio_bloom_kawase_up0")
+                        .withColorAttachment(att.bloomUp0View())
+                        .build())) {
+            pass.setPipeline(bloomKawaseUp);
+            pass.setUniform("FrameUniforms", uniforms.frameBuffer());
+            pass.setUniform("uLowMip", att.bloomUp1View(), linearClamp);
+            pass.setUniform("uSkipMip", att.bloomMip0View(), linearClamp);
+            pass.draw(3, 1, 0, 0);
+        }
 
         // 6. composite5 (AgX Tonemap + Vignette + Dither):
-        //    - When TAAU/TAA already produced native displayW x displayH HDR -> write directly to displayLdr
+        //    - When MetalFX / TAAU / TAA already produced native displayW x displayH HDR -> write directly to displayLdr
         //    - Otherwise (FSR 1.0 or OFF without TAA) -> write to internal renderW x renderH colortex0
-        GpuTextureView tonemapOutView = runTaaResolve ? att.displayLdrView() : att.colortex0View();
+        GpuTextureView tonemapOutView = resolvedToDisplay ? att.displayLdrView() : att.colortex0View();
+        CompiledRenderPipeline tonemapPipeline = resolvedToDisplay ? composite5Ldr : composite5;
         try (RenderPass pass = encoder.createRenderPass(
                 RenderPassDescriptor.builder(() -> "raindio_composite5_exposure")
                         .withColorAttachment(tonemapOutView)
                         .build())) {
-            pass.setPipeline(composite5);
+            pass.setPipeline(tonemapPipeline);
             pass.setUniform("FrameUniforms", uniforms.frameBuffer());
             pass.setUniform("colortex0", hdrPostTaaView, linearClamp);
             pass.setUniform("colortex3", att.bloomTightView(), linearClamp);
@@ -398,9 +503,13 @@ public final class RaindioCompositePipelines implements AutoCloseable {
         closeQuietly(composite0); composite0 = null;
         closeQuietly(composite1); composite1 = null;
         closeQuietly(composite2); composite2 = null;
+        closeQuietly(compositeVolumetrics); compositeVolumetrics = null;
         closeQuietly(composite3); composite3 = null;
         closeQuietly(composite4); composite4 = null;
+        closeQuietly(bloomKawaseDown); bloomKawaseDown = null;
+        closeQuietly(bloomKawaseUp); bloomKawaseUp = null;
         closeQuietly(composite5); composite5 = null;
+        closeQuietly(composite5Ldr); composite5Ldr = null;
         closeQuietly(taaResolve); taaResolve = null;
         closeQuietly(fsrEasu); fsrEasu = null;
         closeQuietly(finalPass); finalPass = null;

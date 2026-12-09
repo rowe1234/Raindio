@@ -25,6 +25,29 @@ public final class RaindioMetalRtBridge {
 
     private RaindioMetalRtBridge() {}
 
+    public static synchronized boolean ensureLibraryLoaded() {
+        if (libraryLoaded) return true;
+        String os = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
+        String arch = System.getProperty("os.arch", "").toLowerCase(Locale.ROOT);
+        if (!os.contains("mac") || (!arch.contains("aarch64") && !arch.contains("arm64"))) {
+            return false;
+        }
+        try (InputStream in = RaindioMetalRtBridge.class.getResourceAsStream(RESOURCE_PATH)) {
+            if (in == null) {
+                return false;
+            }
+            Path tmp = Files.createTempFile("libraindio_metal_rt_", ".dylib");
+            tmp.toFile().deleteOnExit();
+            Files.copy(in, tmp, StandardCopyOption.REPLACE_EXISTING);
+            System.load(tmp.toAbsolutePath().toString());
+            libraryLoaded = true;
+            return true;
+        } catch (Throwable t) {
+            RaindioClientMod.LOGGER.warn("[Raindio Metal] Failed to load native Apple Silicon dylib.", t);
+            return false;
+        }
+    }
+
     public static synchronized boolean initIfSupported() {
         if (probed) return hwRtAvailable;
         probed = true;
@@ -36,17 +59,11 @@ public final class RaindioMetalRtBridge {
             return false;
         }
 
-        try (InputStream in = RaindioMetalRtBridge.class.getResourceAsStream(RESOURCE_PATH)) {
-            if (in == null) {
-                RaindioClientMod.LOGGER.info("[Raindio Metal RT] Native dylib not bundled ({}); using Vulkan Voxel RT.", RESOURCE_PATH);
-                return false;
-            }
-            Path tmp = Files.createTempFile("libraindio_metal_rt_", ".dylib");
-            tmp.toFile().deleteOnExit();
-            Files.copy(in, tmp, StandardCopyOption.REPLACE_EXISTING);
-            System.load(tmp.toAbsolutePath().toString());
-            libraryLoaded = true;
-
+        if (!ensureLibraryLoaded()) {
+            RaindioClientMod.LOGGER.info("[Raindio Metal RT] Native dylib not bundled ({}); using Vulkan Voxel RT.", RESOURCE_PATH);
+            return false;
+        }
+        try {
             boolean ok = nativeInit();
             deviceName = nativeGetDeviceName();
             hwRtAvailable = ok && nativeHasApple9HwRt();
@@ -64,7 +81,7 @@ public final class RaindioMetalRtBridge {
             }
             return hwRtAvailable;
         } catch (Throwable t) {
-            RaindioClientMod.LOGGER.warn("[Raindio Metal RT] Failed to load native Metal RT bridge; falling back to Vulkan Voxel RT.", t);
+            RaindioClientMod.LOGGER.warn("[Raindio Metal RT] Failed to initialize Metal RT bridge; falling back to Vulkan Voxel RT.", t);
             hwRtAvailable = false;
             return false;
         }
@@ -95,9 +112,19 @@ public final class RaindioMetalRtBridge {
         return nativeCommitBatchAndRebuildTlasAsync();
     }
 
-    public static boolean traceAsync(int channel, int rayCount, ByteBuffer rayInDirectBuf, ByteBuffer hitOutDirectBuf) {
-        if (!hwRtAvailable) return false;
-        return nativeTraceAsync(channel, rayCount, rayInDirectBuf, hitOutDirectBuf);
+    public static int kickTraceAsync(int channel, int rayCount, ByteBuffer rayInDirectBuf, int rayTag) {
+        if (!hwRtAvailable) return -1;
+        return nativeKickTraceAsync(channel, rayCount, rayInDirectBuf, rayTag);
+    }
+
+    public static int harvestTraceAsync(int channel, int rayCount, ByteBuffer hitOutDirectBuf, boolean waitIfPending) {
+        if (!hwRtAvailable) return -1;
+        return nativeHarvestTraceAsync(channel, rayCount, hitOutDirectBuf, waitIfPending);
+    }
+
+    public static int traceAsync(int channel, int rayCount, ByteBuffer rayInDirectBuf, ByteBuffer hitOutDirectBuf, int rayTag) {
+        if (!hwRtAvailable) return -1;
+        return nativeTraceAsync(channel, rayCount, rayInDirectBuf, hitOutDirectBuf, rayTag);
     }
 
     public static void shutdown() {
@@ -121,6 +148,8 @@ public final class RaindioMetalRtBridge {
     private static native void nativeRemoveSection(long sectionKey);
     private static native void nativeClearSections();
     private static native int nativeCommitBatchAndRebuildTlasAsync();
-    private static native boolean nativeTraceAsync(int channel, int rayCount, ByteBuffer rayInDirectBuf, ByteBuffer hitOutDirectBuf);
+    private static native int nativeKickTraceAsync(int channel, int rayCount, ByteBuffer rayInDirectBuf, int rayTag);
+    private static native int nativeHarvestTraceAsync(int channel, int rayCount, ByteBuffer hitOutDirectBuf, boolean waitIfPending);
+    private static native int nativeTraceAsync(int channel, int rayCount, ByteBuffer rayInDirectBuf, ByteBuffer hitOutDirectBuf, int rayTag);
     private static native void nativeShutdown();
 }
