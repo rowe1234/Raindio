@@ -48,22 +48,6 @@ A standalone Fabric shader mod for **Minecraft 26.3 (native Vulkan backend)** �
 2. Place it in the `.minecraft/mods` folder.
 3. Launch the game and switch the graphics backend to **Vulkan** in Video Settings.
 
-## Building from source
-
-```bash
-# (Optional) Only needed when modifying the native Metal code: rebuild the hardware RT dylib on macOS
-bash src/main/native/macos/build_metal_rt.sh
-
-# Compile GLSL -> SPIR-V and package the mod JAR
-./run-gradle.sh build
-```
-
-Build output: `build/libs/raindio-mod-1.2.4+mc26.3.jar` (embeds `libraindio_metal_rt.dylib` and all `.spv` shaders).
-
-Every push to `main` is also built automatically by GitHub Actions, so the released jar always matches the source.
-
-## Directory structure
-
 ```text
 src/main/
 ├── java/com/raindio/
